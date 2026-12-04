@@ -71,6 +71,19 @@ public class Iide.SearchWindow : Adw.Window {
                                          text_search_page.search_title (),
                                          text_search_page.search_icon_name ());
         text_search_page.close_requested.connect_after (close);
+
+        // Четвёртый режим: текст в ОТКРЫТЫХ редакторах (буферы в памяти,
+        // видит несохранённые правки)
+        var editors_search_page = new SearchPage (
+            this.parent_session,
+            new OpenEditorsSearchEngine (this.parent_session)
+        );
+        view_stack.add_titled_with_icon (
+                                         editors_search_page,
+                                         editors_search_page.search_kind (),
+                                         editors_search_page.search_title (),
+                                         editors_search_page.search_icon_name ());
+        editors_search_page.close_requested.connect_after (close);
     }
 
     // Метод для программного переключения вкладки (например, по Ctrl+Shift+O)

@@ -34,6 +34,7 @@ iide_sources = [
     'Widgets/Find/Engines/SymbolsSearchEngine.vala',
     'Widgets/Find/Engines/FzfSearchEngine.vala',
     'Widgets/Find/Engines/TextSearchEngine.vala',
+    'Widgets/Find/Engines/OpenEditorsSearchEngine.vala',
     'Widgets/Find/SearchWindow.vala',
     'Widgets/PreferencesDialog.vala',
     'Widgets/WelcomeDialog.vala',

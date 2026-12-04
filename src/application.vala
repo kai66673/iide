@@ -52,6 +52,7 @@ public class Iide.Application : Adw.Application {
         action_manager.register_action (this, new FuzzyFinderAction (this));
         action_manager.register_action (this, new SearchSymbolAction (this));
         action_manager.register_action (this, new SearchInFilesAction (this));
+        action_manager.register_action (this, new SearchOpenEditorsAction (this));
         action_manager.register_action (this, new ZoomInAction ());
         action_manager.register_action (this, new ZoomOutAction ());
         action_manager.register_action (this, new ZoomResetAction ());
@@ -551,6 +552,36 @@ private class Iide.SearchInFilesAction : Iide.AppAction {
         if (win != null) {
             var dialog = new Iide.SearchWindow (win.session, win.session.document_manager);
             dialog.set_active_page ("text");
+            dialog.present ();
+        }
+    }
+}
+
+private class Iide.SearchOpenEditorsAction : Iide.AppAction {
+    private weak Iide.Application app;
+
+    public SearchOpenEditorsAction (Iide.Application app) {
+        this.app = app;
+    }
+
+    public override string id { get { return "search-open-editors"; } }
+    public override string name { get { return _("Search in Open Editors"); } }
+    public override string? description { get { return _("Search text across currently open documents"); } }
+    public override string? icon_name { get { return "edit-find-symbolic"; } }
+    public override string? category { get { return "Edit"; } }
+    // Акселератора нет — вход через страницу «Open Editors» в SearchWindow
+    // и через будущую палитру команд (> search in open editors)
+    public override string? default_shortcut { get { return null; } }
+
+    public override bool can_execute () {
+        return app ? .active_window is Iide.Window;
+    }
+
+    public override void execute () {
+        var win = app ? .active_window as Iide.Window;
+        if (win != null) {
+            var dialog = new Iide.SearchWindow (win.session, win.session.document_manager);
+            dialog.set_active_page ("editors");
             dialog.present ();
         }
     }
