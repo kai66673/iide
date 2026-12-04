@@ -24,22 +24,26 @@ public class Iide.DiagnosticsBar : Gtk.Box {
                 total_warnings += item.warnings;
             }
         }
+
+        public void clear () {
+            _data.clear ();
+        }
     }
 
-    private SourceView source_view;
+    // unowned: бар теперь один на окно, цель меняется вместе с активным редактором
+    private unowned SourceView? source_view = null;
     private Gtk.Label error_label;
     private Gtk.Label warn_label;
     private Iide.DiagnosticsPopover diag_popover = null;
 
     private _Statistics statistics;
 
-    public DiagnosticsBar (SourceView source_view) {
+    public DiagnosticsBar () {
         Object (
             orientation: Gtk.Orientation.HORIZONTAL,
             spacing: 8
         );
 
-        this.source_view = source_view;
         statistics = new _Statistics ();
 
         // Ошибки (Красный)
@@ -60,6 +64,23 @@ public class Iide.DiagnosticsBar : Gtk.Box {
         this.init_diagnostics_interaction ();
         this.add_css_class ("diagnostic-box");
 
+        this.hide ();
+    }
+
+    // Смена целевого редактора: попап создаётся заново под новую цель,
+    // счётчики сбрасывает вызывающий (данные перекладываются из кэша TextView).
+    public void set_target (SourceView ? view) {
+        this.source_view = view;
+        if (this.diag_popover != null) {
+            this.diag_popover.destroy ();
+            this.diag_popover = null;
+        }
+    }
+
+    public void reset_diagnostics () {
+        statistics.clear ();
+        this.error_label.label = "0";
+        this.warn_label.label = "0";
         this.hide ();
     }
 
@@ -115,9 +136,14 @@ public class Iide.DiagnosticsBar : Gtk.Box {
     }
 
     private void show_diagnostics_popup () {
+        var view = this.source_view;
+        if (view == null) {
+            return;
+        }
+
         if (this.diag_popover == null) {
             // Создаем попап, привязывая его к diagnostic_box
-            this.diag_popover = new Iide.DiagnosticsPopover (this, this.source_view);
+            this.diag_popover = new Iide.DiagnosticsPopover (this, view);
         }
 
         // Обновляем список ошибок из буфера перед показом

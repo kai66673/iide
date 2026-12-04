@@ -1,6 +1,8 @@
 public class Iide.DiagnosticsPopover : Gtk.Popover {
     private Gtk.ListBox list_box;
-    private GtkSource.View text_view;
+    // unowned: попап живёт в оконном статус-баре и пересоздаётся при смене цели;
+    // strong-поле пинновало бы целевой редактор (теория из fix-leaks)
+    private unowned GtkSource.View text_view;
 
     public DiagnosticsPopover (Gtk.Widget parent, GtkSource.View view) {
         this.set_parent (parent);
