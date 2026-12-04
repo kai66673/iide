@@ -58,7 +58,26 @@ public class Iide.TextView : Panel.Widget {
     private GtkSource.Map source_map;
     private FontZoomer font_zoomer;
     private Iide.SettingsService settings;
-    private EditorStatusBar editor_status_bar;
+
+    // === Кэш состояния для оконного статус-бара (WindowEditorStatusBar) ===
+    // При смене активного редактора бар забирает эти значения, а живые изменения
+    // редактор толкает в окно напрямую (editor_status_* методы Window).
+    private Gee.List<SourceNodeItem?>? last_crumbs = null;
+    private string last_position_text = "1:1";
+
+    public class DiagStat {
+        public int errors;
+        public int warnings;
+        public DiagStat (int errors, int warnings) {
+            this.errors = errors;
+            this.warnings = warnings;
+        }
+    }
+    private Gee.HashMap<string, DiagStat> diag_stats = new Gee.HashMap<string, DiagStat> ();
+
+    public unowned Gee.HashMap<string, DiagStat> get_diagnostics_stats () { return diag_stats; }
+    public Gee.List<SourceNodeItem?>? get_last_breadcrumbs () { return last_crumbs; }
+    public string get_last_position () { return last_position_text; }
 
     // unowned-поля для синхронизации скролла карты: замыкание на value-changed
     // не должно strong-держать гайки (ими владеют scrolledwindow и map)
@@ -158,10 +177,8 @@ public class Iide.TextView : Panel.Widget {
         var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 0);
 
         box.append (subbox);
-
-        this.editor_status_bar = new EditorStatusBar (source_view);
-        box.append (this.editor_status_bar);
-        source_view.breadcrumbs_changed.connect (this.editor_status_bar.update_breadcrumbs);
+        // Строка статуса у каждой вкладки отсюда перенесена в статус-бар окна
+        // (WindowEditorStatusBar) — здесь её больше нет.
 
         child = box;
 
@@ -193,12 +210,37 @@ public class Iide.TextView : Panel.Widget {
             int col = insert.get_line_index (); // Используем байтовый индекс для честности
             int sel_len = insert.get_offset () - selection.get_offset ();
 
-            editor_status_bar.update_position (line, col, sel_len);
+            // Кэш + прямой толчок в окно: строку статуса рисует оконный бар,
+            // формат прежний (см. старый EditorStatusBar.update_position)
+            if (sel_len > 0) {
+                last_position_text = "%d:%d (%d selected)".printf (line + 1, col + 1, sel_len);
+            } else {
+                last_position_text = "%d:%d".printf (line + 1, col + 1);
+            }
+            session.window?.editor_status_position (this);
         });
 
         // Режим вставки (Insert/Overwrite)
         source_view.notify["overwrite"].connect (() => {
-            editor_status_bar.update_mode (source_view.overwrite);
+            session.window?.editor_status_overwrite (this);
+        });
+
+        // Крошки: кэш + толчок в окно — за активным редактором следит оконный бар
+        source_view.breadcrumbs_changed.connect ((crumbs) => {
+            last_crumbs = crumbs;
+            session.window?.editor_status_crumbs (this, crumbs);
+        });
+
+        // Фокус в этот редактор → окно назначает его целью статус-бара
+        var focus_ctrl = new Gtk.EventControllerFocus ();
+        focus_ctrl.enter.connect (() => {
+            session.window?.on_editor_focus_in (this);
+        });
+        this.add_controller (focus_ctrl);
+
+        // Закрытие вкладки: окно сбросит/переназначит цель статус-бара
+        this.destroy.connect (() => {
+            session.window?.on_editor_destroyed (this);
         });
 
         this.main_adjustment = scroll.get_vadjustment ();
@@ -239,20 +281,11 @@ public class Iide.TextView : Panel.Widget {
 
         esc_key_ctrl.key_pressed.connect ((keyval, keycode, state) => {
             if (keyval == Gdk.Key.Escape) {
-                // Запрашиваем родительский статус-бар у этого TextView.
-                // Предполагается, что ваш EditorStatusBar доступен через свойство/метод, 
-                // либо лежит в той же иерархии контейнеров (например, у них общий родитель Box).
-                // Если у вас статус-бар сохранен в приватном поле text_view_container.status_bar:
-                if (this.editor_status_bar != null) {
-                    
-                    // Проверяем, открыт ли сейчас поиск (чтобы Esc не срабатывал вхолостую).
-                    // Для этого можно добавить простой геттер в EditorStatusBar или проверять visible_child_name
-                    if (this.editor_status_bar.is_search_bar_visible ()) {
-                        this.editor_status_bar.hide_search_bar ();
-                        
-                        // Возвращаем true, полностью останавливая дальнейшее распространение Esc в GTK
-                        return true; 
-                    }
+                // Поиск теперь один на окно (WindowEditorStatusBar): просим окно
+                // закрыть поиск, только если его цель — этот редактор.
+                // Возвращаем true, останавливая дальнейшее распространение Esc в GTK
+                if (session.window?.close_editor_find (this) == true) {
+                    return true;
                 }
             }
             return false; // Все остальные клавиши пропускаем дальше свободно
@@ -273,7 +306,8 @@ public class Iide.TextView : Panel.Widget {
     }
 
     public void show_search_bar () {
-        this.editor_status_bar.show_search_bar ();
+        // Поиск переехал в статус-бар окна — открываем его с этим редактором в качестве цели
+        session.window?.open_editor_find (this);
     }
 
     public override void size_allocate (int width, int height, int baseline) {
@@ -349,7 +383,10 @@ public class Iide.TextView : Panel.Widget {
 
         text_buffer.end_user_action ();
 
-        this.editor_status_bar.update_diagnostics (server_name, lsp_error_count, lsp_warning_count);
+        // Кэш статистики по серверам + толчок в окно: при ретаргете бара на этот
+        // редактор счётчики будут восстановлены из diag_stats
+        diag_stats.set (server_name, new DiagStat (lsp_error_count, lsp_warning_count));
+        session.window?.editor_status_diagnostics (this);
     }
 
     public void select_and_scroll (int line, int start_col, int end_col, bool is_new) {

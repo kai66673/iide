@@ -2,12 +2,18 @@
 */
 
 public class Iide.FindBar : Gtk.Box {
-    private SourceView source_view;
+    // Целевой редактор меняется при смене активного (WindowEditorStatusBar.set_target).
+    // unowned: бар принадлежит окну и не должен держать закрытые редакторы.
+    private unowned SourceView? source_view = null;
     private Gtk.Entry search_entry;
 
-    // Нативные поисковые структуры GtkSourceView 5
+    // Нативные поисковые структуры GtkSourceView 5.
+    // Настройки ОДИН экземпляр на все редакторы (текст запроса и флаги живут
+    // в них и сохраняются между сменами цели), а SearchContext — по одному
+    // на буфер: пересоздаётся в set_target, старый выкупается вместе со
+    // своей подсветкой.
     private GtkSource.SearchSettings search_settings;
-    private GtkSource.SearchContext search_context;
+    private GtkSource.SearchContext? search_context = null;
 
     // Кнопки навигации
     private Gtk.Button prev_btn;
@@ -20,20 +26,14 @@ public class Iide.FindBar : Gtk.Box {
     // Сигнал, чтобы статус-бар знал, когда закрыть панель поиска по клавише Esc
     public signal void close_requested ();
 
-    public FindBar (SourceView source_view) {
+    public FindBar () {
         Object (orientation: Gtk.Orientation.HORIZONTAL, spacing: 6);
-        this.source_view = source_view;
         this.add_css_class ("editor-find-bar");
 
         var icon_provider = SymbIconProvider.get_instance ();
 
-        // Инициализируем нативный поисковый движок
-        var buffer = source_view.get_buffer () as GtkSource.Buffer;
+        // Инициализируем нативный поисковый движок (context появится в set_target)
         this.search_settings = new GtkSource.SearchSettings ();
-        this.search_context = new GtkSource.SearchContext (buffer, this.search_settings);
-        
-        // Включаем автоматическую подсветку ВСЕХ найденных совпадений в коде
-        this.search_context.highlight = true;
 
         // Поле ввода текста
         this.search_entry = new Gtk.Entry ();
@@ -113,6 +113,29 @@ public class Iide.FindBar : Gtk.Box {
             return false;
         });
         this.search_entry.add_controller (key_ctrl);
+    }
+
+    /**
+     * Смена целевого редактора: SearchContext пересоздаётся под буфер новой цели,
+     * текст запроса/флаги в общих SearchSettings — подсветка на новой цели
+     * включается сама, если поиск открыт.
+     */
+    public void set_target (SourceView ? view) {
+        // Старый контекст выкупается (вместе с подсветкой старого документа);
+        // его обработчик occurrences-count привязан connect_object к нему же.
+        this.search_context = null;
+        this.source_view = view;
+        this.update_match_count ();
+
+        if (view == null) {
+            return;
+        }
+
+        var buffer = view.get_buffer () as GtkSource.Buffer;
+        this.search_context = new GtkSource.SearchContext (buffer, this.search_settings);
+
+        // Включаем автоматическую подсветку ВСЕХ найденных совпадений в коде
+        this.search_context.highlight = true;
 
         // Подписываемся на асинхронное уведомление от движка об изменении количества совпадений
         this.search_context.notify["occurrences-count"].connect (() => {
@@ -126,12 +149,12 @@ public class Iide.FindBar : Gtk.Box {
      */
     public void grab_search_focus (string? selected_text) {
         this.search_entry.grab_focus ();
-        
+
         // Если в редакторе было валидное однострочное выделение
         if (selected_text != null && selected_text.length > 0 && !selected_text.contains ("\n")) {
             this.search_entry.text = selected_text;
         }
-        
+
         this.search_entry.select_region (0, -1); // Выделяем для возможности мгновенной перезаписи
     }
 
@@ -143,7 +166,13 @@ public class Iide.FindBar : Gtk.Box {
     }
 
     private void jump_to_next () {
-        var buffer = this.source_view.get_buffer ();
+        var view = this.source_view;
+        var context = this.search_context;
+        if (view == null || context == null) {
+            return;
+        }
+
+        var buffer = view.get_buffer ();
         Gtk.TextIter start_search_iter;
         
         Gtk.TextIter sel_start, sel_end;
@@ -158,30 +187,39 @@ public class Iide.FindBar : Gtk.Box {
         Gtk.TextIter match_start, match_end;
         bool wrapped;
 
-        if (this.search_context.forward (start_search_iter, out match_start, out match_end, out wrapped)) {
+        if (context.forward (start_search_iter, out match_start, out match_end, out wrapped)) {
             buffer.select_range (match_start, match_end);
-            this.source_view.scroll_to_iter (match_start, 0.0, false, 0.5, 0.5);
+            view.scroll_to_iter (match_start, 0.0, false, 0.5, 0.5);
         }
     }
 
     private void jump_to_previous () {
+        var view = this.source_view;
+        var context = this.search_context;
+        if (view == null || context == null) {
+            return;
+        }
+
         Gtk.TextIter cursor_iter;
-        var buffer = this.source_view.get_buffer ();
+        var buffer = view.get_buffer ();
         buffer.get_iter_at_mark (out cursor_iter, buffer.get_insert ());
 
         Gtk.TextIter match_start, match_end;
         bool wrapped;
 
         // Нативный асинхронный поиск назад относительно курсора
-        if (this.search_context.backward (cursor_iter, out match_start, out match_end, out wrapped)) {
+        if (context.backward (cursor_iter, out match_start, out match_end, out wrapped)) {
             buffer.select_range (match_start, match_end);
-            this.source_view.scroll_to_iter (match_start, 0.0, false, 0.5, 0.5);
+            view.scroll_to_iter (match_start, 0.0, false, 0.5, 0.5);
         }
     }
 
     private void update_match_count () {
-        int total = this.search_context.occurrences_count;
-        if (total <= 0 || this.search_entry.text.length == 0) {
+        var view = this.source_view;
+        var context = this.search_context;
+
+        int total = (context != null) ? context.occurrences_count : 0;
+        if (total <= 0 || this.search_entry.text.length == 0 || view == null || context == null) {
             this.prev_btn.sensitive = false;
             this.next_btn.sensitive = false;
             return;
@@ -189,18 +227,18 @@ public class Iide.FindBar : Gtk.Box {
 
         // Вычисляем, на каком по счету совпадении сейчас стоит курсор
         Gtk.TextIter cursor_iter;
-        var buffer = this.source_view.get_buffer ();
+        var buffer = view.get_buffer ();
         buffer.get_iter_at_mark (out cursor_iter, buffer.get_insert ());
 
-        int current_position = this.search_context.get_occurrence_position (cursor_iter, cursor_iter);
+        int current_position = context.get_occurrence_position (cursor_iter, cursor_iter);
         
         // Если get_occurrence_position вернул -1, значит мы между совпадениями, 
         // найдем позицию ближайшего следующего совпадения
         if (current_position <= 0) {
             Gtk.TextIter next_start, next_end;
             bool wrapped;
-            if (this.search_context.forward (cursor_iter, out next_start, out next_end, out wrapped)) {
-                current_position = this.search_context.get_occurrence_position (next_start, next_end);
+            if (context.forward (cursor_iter, out next_start, out next_end, out wrapped)) {
+                current_position = context.get_occurrence_position (next_start, next_end);
             }
         }
 
