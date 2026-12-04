@@ -30,7 +30,9 @@ public class Iide.Application : Adw.Application {
     public Application () {
         Object (
                 application_id: "org.github.kai66673.iide",
-                flags: ApplicationFlags.DEFAULT_FLAGS,
+                // HANDLES_OPEN: аргументы-файлы (`iide file.c`) приходят в open(),
+                // иначе Gio печатает GLib-GIO-CRITICAL "can not open files" и ничего не открывает
+                flags: ApplicationFlags.HANDLES_OPEN,
                 resource_base_path: "/org/github/kai66673/iide"
         );
     }
@@ -106,9 +108,11 @@ public class Iide.Application : Adw.Application {
         );
     }
 
-    public override void activate () {
-        base.activate ();
+    public override void startup () {
+        base.startup ();
 
+        // Инициализация дисплея — в startup, а не в activate: при запуске с файлами
+        // GApplication вызывает open() вместо activate(), и без этого окна были бы без стилей
         var icon_theme = Gtk.IconTheme.get_for_display (Gdk.Display.get_default ());
         icon_theme.add_resource_path ("/org/github/kai66673/iide/icons");
 
@@ -129,22 +133,78 @@ public class Iide.Application : Adw.Application {
         );
 
         register_embedded_fonts ();
+    }
 
-        // Если нет сохранённого проекта — показываем WelcomeDialog
+    public override void activate () {
+        base.activate ();
+
         if (this.active_window != null) {
             this.active_window.present ();
             return;
         }
 
-        var settings = Iide.SettingsService.get_instance ();
-        string project_path = settings.current_project_path;
+        create_window_for_saved_project ();
+    }
 
+    // CLI/DBus аргументы-файлы: открываем в активном окне или создаём окно
+    public override void open (GLib.File[] files, string hint) {
+        var dirs = new Gee.ArrayList<GLib.File> ();
+        var docs = new Gee.ArrayList<GLib.File> ();
+        foreach (var file in files) {
+            if (file.query_file_type (FileQueryInfoFlags.NONE, null) == FileType.DIRECTORY) {
+                dirs.add (file);
+            } else {
+                docs.add (file);
+            }
+        }
+
+        var win = this.active_window as Iide.Window;
+        if (win != null) {
+            // Каталог аргументом — открыть как проект (как выбор в WelcomeDialog)
+            if (!dirs.is_empty) {
+                open_project_in_window (win, dirs.get (0));
+            }
+            win.present ();
+            win.open_files (docs.to_array ());
+            return;
+        }
+
+        if (!dirs.is_empty) {
+            // Запоминаем проект до создания окна — конструктор Window сам загрузит его из настроек
+            var dir = dirs.get (0);
+            settings.current_project_path = dir.get_path ();
+            settings.add_recent_project (dir.get_path ());
+            if (dir.get_parent () != null) {
+                settings.last_open_directory = dir.get_parent ().get_path ();
+            }
+            create_main_window (dir);
+        } else if (settings.current_project_path != "") {
+            create_window_for_saved_project ();
+        } else {
+            // Сохранённого проекта нет: окно с корнем в папке первого файла;
+            // настройки не трогаем — проект не загружаем (полупустой state для v1 осознанный)
+            create_main_window (docs.get (0).get_parent ());
+        }
+
+        var new_win = this.active_window as Iide.Window;
+        if (new_win != null) {
+            new_win.open_files (docs.to_array ());
+        }
+    }
+
+    private void create_window_for_saved_project () {
+        string project_path = settings.current_project_path;
         if (project_path == null || project_path == "") {
             show_welcome_dialog ();
         } else {
             var project_root = GLib.File.new_for_path (project_path);
             create_main_window (project_root);
         }
+    }
+
+    private void open_project_in_window (Iide.Window win, GLib.File project_root) {
+        // open_project_folder сам обновляет current_project_path/recent/last_open_directory
+        win.session.project_manager.open_project_folder.begin (project_root);
     }
 
     public void show_welcome_dialog () {

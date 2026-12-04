@@ -1,6 +1,7 @@
 [Desktop Entry]
 Name=iide
-Exec=iide
+# %U — аргументы-файлы/URL приходят в Application::open (HANDLES_OPEN)
+Exec=iide %U
 Icon=org.github.kai66673.iide
 Terminal=false
 Type=Application

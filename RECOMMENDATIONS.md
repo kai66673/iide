@@ -171,8 +171,22 @@ A/B на живом экземпляре (схема зарегистриров�
   DiagnosticsPanel, поисковые движки (по 1), LspService, DocumentManager (невинные:
   this-менеджер и одноразовые async-колбэки), DapService, application (по 1).
   Аналогичный разбор им не противопоказан, но текучесть вкладок они не блокируют.
-- iide не умеет запуск из CLI с файлом (GApplication без HANDLES_OPEN) — при
-  `iide file.c` GLib-GIO-CRITICAL "can not open files". Не критично, но неожиданно.
+- ~~iide не умеет запуск из CLI с файлом (GApplication без HANDLES_OPEN) — при
+  `iide file.c` GLib-GIO-CRITICAL "can not open files".~~ Закрыто (ветка fix-cli-open, 04.12.2026):
+  флаг HANDLES_OPEN + override `Application::open()`; инициализация дисплея (иконки/CSS/шрифты)
+  перенесена из activate() в startup() — при запуске с файлами activate() не вызывается, и без
+  переноса окна остались бы без стилей. Семантика: файлы → вкладки активного (или нового) окна;
+  первый аргумент-каталог → проект (как выбор в WelcomeDialog); файл без сохранённого проекта →
+  окно с корнем в папке файла, настройки не меняются (проект не грузится — осознанный v1-компромисс).
+  В .desktop добавлен %U. Смоук×5 (холодный+файлы, второй экземпляр, каталог в живое окно,
+  холодный+каталог, файл без сохранённого проекта) — GLib-GIO-CRITICAL ноль, файлы открываются.
+
+- (pre-existing, вскрыт смоуком CLI) WindowSession.current_project_root присваивается один раз —
+  в конструкторе Window; open_project_folder() его не обновляет. При смене проекта в живом окне
+  (меню OpenProjectAction или аргумент-каталог `iide <dir>` в запущенный экземпляр) корень сессии
+  остаётся старым: заголовок окна, каталог .iide, lsp.json и workspace.json резолвятся по
+  ПРЕЖНЕМУ проекту (проверено: «Created internal .iide/» для нового проекта отработал по старому
+  пути). Направление починки: обновлять session.current_project_root в начале open_project_folder().
 
 - Deprecated-наследие GTK: Gtk.TreeView/TreeStore/CellRenderer целиком в
   DapVariablesWidget и DapCallStackWidget (~38 упоминаний, из GTK5 уйдут),

@@ -627,6 +627,18 @@ public class Iide.Window : Panel.DocumentWorkspace {
         }
     }
 
+    // Открытие файлов из аргументов командной строки (см. Application::open) —
+    // каждое имя становится новой вкладкой редактора
+    public void open_files (GLib.File[] files) {
+        foreach (var file in files) {
+            if (!file.query_exists (null)) {
+                warning ("Файл не найден: %s", file.get_path ());
+                continue;
+            }
+            session.document_manager.open_document (file, null);
+        }
+    }
+
     public void open_project_dialog () {
         var dialog = new Gtk.FileDialog () {
             title = _("Open Project"),
