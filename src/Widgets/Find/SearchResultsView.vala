@@ -5,6 +5,8 @@ public class Iide.SearchResultItem : Gtk.Box {
 
     public SearchResultItem() {
         Object(orientation: Gtk.Orientation.HORIZONTAL, spacing: 12);
+        // хук для CSS-плотности в QuickAccess (см. .quick-access в style.css)
+        this.add_css_class("search-result-item");
         this.margin_start = 8;
         this.margin_end = 8;
         this.margin_top = 6;
@@ -69,6 +71,13 @@ public class Iide.SearchResultItem : Gtk.Box {
         var line_prefix = result.line_number == -1 ? "" : (result.line_number + 1).to_string() + ": ";
         name_label.set_markup(line_prefix + highlighted_name);
         path_label.set_label(result.relative_path);
+
+        // рядки переиспользуются — флаги не должны перетекать между bind
+        if (result.mono_preview) {
+            name_label.add_css_class("monospace"); // утилитарный класс libadwaita
+        } else {
+            name_label.remove_css_class("monospace");
+        }
 
         // рядки переиспользуются списком — старый иконку надо снять, иначе
         // при переборе (смена движка/движок-пагинация) в icon_box копятся дубли

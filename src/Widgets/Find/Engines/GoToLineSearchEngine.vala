@@ -153,7 +153,7 @@ public class Iide.GoToLineSearchEngine : SearchEngine, Object {
             matches,
             null,
             1000
-        ));
+        ) { mono_preview = true });
 
         return results;
     }

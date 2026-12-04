@@ -58,7 +58,7 @@ public class Iide.TextSearchEngine : SearchEngine, Object {
                                                             matches,
                                                             null,
                                                             score
-                        ));
+                        ) { mono_preview = true });
                     }
                     line_num++;
                 }
@@ -177,7 +177,7 @@ public class Iide.TextSearchEngine : SearchEngine, Object {
                                                         res.file_path, res.relative_path,
                                                         res.line_number, res.line_content,
                                                         matches, null, score
-                ));
+                ) { mono_preview = true });
             }
         }
 

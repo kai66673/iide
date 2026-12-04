@@ -14,7 +14,10 @@
  * (Ctrl+Shift+P, предзапол '>').
  */
 
-public class Iide.QuickAccess : Adw.Window {
+// плоское modal-окно по канону попапов проекта (Gtk.Window + decorated:false +
+// CSS-класс, как TabSwitcherPopup): Adw.Window здесь только добавил бы
+// заголовок/CSD-кнопки палитре, которой они не нужны
+public class Iide.QuickAccess : Gtk.Window {
     private weak Iide.WindowSession session;
 
     private Gtk.SearchEntry entry;
@@ -42,7 +45,9 @@ public class Iide.QuickAccess : Adw.Window {
     public QuickAccess (Iide.WindowSession session, string prefill = "") {
         Object (
             transient_for: session.window,
-            modal: true
+            modal: true,
+            decorated: false,   // плоский попап (канон TabSwitcherPopup)
+            resizable: false
         );
         this.session = session;
         set_default_size (640, 460);
@@ -87,7 +92,9 @@ public class Iide.QuickAccess : Adw.Window {
         });
 
         list_view = new Gtk.ListView (selection, factory) {
-            show_separators = true
+            // без сепараторов: ряды с отступом и скруглённым selected (CSS-блок
+            // .quick-access) — в стиле tab-switcher, сепараторы там не нужны
+            show_separators = false
         };
         var scrolled = new Gtk.ScrolledWindow () {
             vexpand = true
@@ -95,7 +102,7 @@ public class Iide.QuickAccess : Adw.Window {
         scrolled.set_child (list_view);
         content.append (scrolled);
 
-        set_content (content);
+        set_child (content); // у Gtk.Window нет set_content (как у Adw.Bin)
 
         entry.search_changed.connect (on_search_changed);
         entry.activate.connect (() => {

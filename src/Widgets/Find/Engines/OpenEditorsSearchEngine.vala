@@ -117,7 +117,7 @@ public class Iide.OpenEditorsSearchEngine : SearchEngine, Object {
                     matches,
                     null,
                     score
-                ));
+                ) { mono_preview = true });
 
                 line_num++;
             }
