@@ -1,14 +1,17 @@
 /*
  * Единое окно быстрого доступа в стиле VS Code Ctrl+P (решение пользователя
- * из плана search-open-editors): без префикса — файлы проекта (fzf),
- * '>' — команды приложения. Невыполнимые команды показываются затемнёнными.
- * Пустой запрос: файлы — MRU недавних документов, команды — весь список.
+ * из плана search-open-editors). Префиксы задают провайдера:
+ *   (без) — файлы проекта (fzf); пустой запрос — MRU недавних документов
+ *   '>'   — команды приложения (AppActionsManager, весь список при пустом)
+ *   '@'   — символы ТЕКУЩЕГО редактора (Tree-sitter аутлайн)
+ *   '#'   — символы workspace (LSP, движок SearchWindow как есть)
+ *   ':'   — переход на строку текущего редактора (42 / 42:15 / +5 / -5)
+ * Невыполнимые команды показываются затемнёнными.
  *
  * Движки переиспользуют контракт SearchEngine/SearchResult; строки рисует
  * тот же SearchResultItem, что и страницы SearchWindow. Точки входа:
  * app.fuzzy-finder (Ctrl+P, без префикса) и app.command-palette
- * (Ctrl+Shift+P, предзапол '>'). Префиксы '@'/'#' (символы файла/workspace)
- * и ':' (строка) — этап 2b плана.
+ * (Ctrl+Shift+P, предзапол '>').
  */
 
 public class Iide.QuickAccess : Adw.Window {
@@ -22,10 +25,19 @@ public class Iide.QuickAccess : Adw.Window {
     // движки живут вместе с окном; кэш файлов — общий (ProjectManager)
     private Iide.FzfSearchEngine? files_engine = null;
     private Iide.CommandsSearchEngine? commands_engine = null;
+    private Iide.EditorSymbolsSearchEngine? editor_symbols_engine = null;
+    private Iide.SymbolsSearchEngine? workspace_symbols_engine = null;
+    private Iide.GoToLineSearchEngine? goto_line_engine = null;
 
     private uint debounce_id = 0;
-    // отбраковка устаревших ответов асинхронных движков (пересекли новый запрос)
+    // отмена предыдущего запроса (LSP '#'/files может тормозить) +
+    // отбраковка устаревших ответов (пересекли новый запрос)
+    private GLib.Cancellable? inflight = null;
     private int search_generation = 0;
+
+    // список целиком режем: LSP workspace/symbol на короткий запрос может
+    // вернуть десятки тысяч строк
+    private const int MAX_LIST = 100;
 
     public QuickAccess (Iide.WindowSession session, string prefill = "") {
         Object (
@@ -40,7 +52,7 @@ public class Iide.QuickAccess : Adw.Window {
 
         entry = new Gtk.SearchEntry () {
             hexpand = true,
-            placeholder_text = _("Open a file by name... ('>' for commands)")
+            placeholder_text = _("Open a file… ('>' commands, '@' symbols, '#' workspace, ':' line)")
         };
         entry.margin_start = 10;
         entry.margin_end = 10;
@@ -122,15 +134,34 @@ public class Iide.QuickAccess : Adw.Window {
         }
     }
 
-    private bool commands_mode_p (string raw_query) {
-        return raw_query.has_prefix (">");
+    // режим по первому символу запроса (ASCII-префиксы, как в VS Code);
+    // ' ' — файловый режим без префикса
+    private char mode_of (string raw_query) {
+        if (raw_query.length == 0) {
+            return ' ';
+        }
+        char c = raw_query[0];
+        return (c == '>' || c == '@' || c == '#' || c == ':') ? c : ' ';
+    }
+
+    private string placeholder_for (char mode) {
+        switch (mode) {
+            case '>':
+                return _("Run a command...");
+            case '@':
+                return _("Go to symbol in current editor...");
+            case '#':
+                return _("Search symbol in workspace (LSP)...");
+            case ':':
+                return _("Go to line: 42, 42:15, or +5 / -5 relative...");
+            default:
+                return _("Open a file by name...");
+        }
     }
 
     private void on_search_changed () {
         string raw = entry.get_text ().strip ();
-        entry.placeholder_text = commands_mode_p (raw)
-            ? _("Run a command...")
-            : _("Open a file by name...");
+        entry.placeholder_text = placeholder_for (mode_of (raw));
 
         if (debounce_id > 0) {
             GLib.Source.remove (debounce_id);
@@ -148,33 +179,73 @@ public class Iide.QuickAccess : Adw.Window {
 
         // замеры снимаем в момент исполнения (debounce мог схлопнуть серию правок)
         string raw = entry.get_text ().strip ();
-        bool commands_mode = commands_mode_p (raw);
-        string query = commands_mode ? raw.substring (1).strip () : raw;
+        char mode = mode_of (raw);
+        string query = mode == ' ' ? raw : raw.substring (1).strip ();
+
+        // снимаем предыдущий незавершённый запрос (LSP '#', сканирование файлов);
+        // саму отмену держим локалом — поле за time-out'ом yield мог сменить
+        // следующий прогон, и по полю мы бы ошиблись, своя это отмена или нет
+        if (inflight != null) {
+            inflight.cancel ();
+        }
+        var my_cancel = new GLib.Cancellable ();
+        inflight = my_cancel;
 
         Gee.List<SearchResult>? results = null;
 
-        if (!commands_mode && query.length == 0) {
+        if (mode == ' ' && query.length == 0) {
             // пустой запрос в файловом режиме — недавние документы (MRU),
             // как в VS Code quick open
             results = recent_files ();
+        } else if (mode == '#' && query.length == 0) {
+            // workspace/symbol без запроса — потенциально десятки тысяч
+            // позиций с серверов; просим набрать текст (порог '<3' у страниц
+            // SearchWindow здесь мягче: LSP фильтрует сам, список режем MAX_LIST)
+            results = new Gee.ArrayList<SearchResult> ();
+        } else if (mode == ':' && query.length == 0) {
+            // одному номеру строки брать неоткуда — пустой список до первой цифры
+            results = new Gee.ArrayList<SearchResult> ();
         } else {
             Iide.SearchEngine engine;
-            if (commands_mode) {
-                if (commands_engine == null) {
-                    commands_engine = new Iide.CommandsSearchEngine ();
-                }
-                engine = commands_engine;
-            } else {
-                if (files_engine == null) {
-                    files_engine = new Iide.FzfSearchEngine (session);
-                }
-                engine = files_engine;
+            switch (mode) {
+                case '>':
+                    if (commands_engine == null) {
+                        commands_engine = new Iide.CommandsSearchEngine ();
+                    }
+                    engine = commands_engine;
+                    break;
+                case '@':
+                    if (editor_symbols_engine == null) {
+                        editor_symbols_engine = new Iide.EditorSymbolsSearchEngine (session);
+                    }
+                    engine = editor_symbols_engine;
+                    break;
+                case '#':
+                    if (workspace_symbols_engine == null) {
+                        workspace_symbols_engine = new Iide.SymbolsSearchEngine (session);
+                    }
+                    engine = workspace_symbols_engine;
+                    break;
+                case ':':
+                    if (goto_line_engine == null) {
+                        goto_line_engine = new Iide.GoToLineSearchEngine (session);
+                    }
+                    engine = goto_line_engine;
+                    break;
+                default:
+                    if (files_engine == null) {
+                        files_engine = new Iide.FzfSearchEngine (session);
+                    }
+                    engine = files_engine;
+                    break;
             }
 
             try {
-                results = yield engine.perform_search (query, new GLib.Cancellable ());
+                results = yield engine.perform_search (query, my_cancel);
             } catch (GLib.Error e) {
-                warning ("QuickAccess search failed: %s", e.message);
+                if (!my_cancel.is_cancelled ()) {
+                    warning ("QuickAccess search failed: %s", e.message);
+                }
                 results = new Gee.ArrayList<SearchResult> ();
             }
         }
@@ -215,9 +286,14 @@ public class Iide.QuickAccess : Adw.Window {
             return;
         }
 
-        var items = new SearchResult[results.size];
+        // жёсткий потолок списка — см. MAX_LIST
+        int n = int.min (results.size, MAX_LIST);
+        var items = new SearchResult[n];
         int i = 0;
         foreach (var result in results) {
+            if (i >= n) {
+                break;
+            }
             items[i++] = result;
         }
         store.splice (0, store.n_items, items);

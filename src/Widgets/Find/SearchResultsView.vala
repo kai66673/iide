@@ -69,9 +69,18 @@ public class Iide.SearchResultItem : Gtk.Box {
         var line_prefix = result.line_number == -1 ? "" : (result.line_number + 1).to_string() + ": ";
         name_label.set_markup(line_prefix + highlighted_name);
         path_label.set_label(result.relative_path);
+
+        // рядки переиспользуются списком — старый иконку надо снять, иначе
+        // при переборе (смена движка/движок-пагинация) в icon_box копятся дубли
+        for (Gtk.Widget? child = icon_box.get_first_child (); child != null;
+             child = icon_box.get_first_child ()) {
+            icon_box.remove (child);
+        }
+
         if (result.icon_widget == null) {
             icon_box.hide();
         } else {
+            icon_box.show();
             icon_box.append(result.icon_widget);
         }
     }

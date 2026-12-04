@@ -36,6 +36,8 @@ iide_sources = [
     'Widgets/Find/Engines/TextSearchEngine.vala',
     'Widgets/Find/Engines/OpenEditorsSearchEngine.vala',
     'Widgets/Find/Engines/CommandsSearchEngine.vala',
+    'Widgets/Find/Engines/EditorSymbolsSearchEngine.vala',
+    'Widgets/Find/Engines/GoToLineSearchEngine.vala',
     'Widgets/Find/FuzzyMatch.vala',
     'Widgets/Find/SearchWindow.vala',
     'Widgets/QuickAccess.vala',
