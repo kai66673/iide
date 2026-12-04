@@ -24,7 +24,6 @@ extern void add_provider_to_display (Gdk.Display display, Gtk.StyleProvider prov
 public class Iide.Application : Adw.Application {
     private Iide.SettingsService settings;
     private Iide.AppActionsManager action_manager;
-    private SimpleActionGroup simple_action_group = new SimpleActionGroup ();
 
     public signal void zoom_changed (int zoom_level);
 
@@ -70,22 +69,12 @@ public class Iide.Application : Adw.Application {
         action_manager.register_action (this, new ShowFindBarAction ());
         action_manager.register_action (this, new LspCodeActionsAction ());
         action_manager.register_action (this, new RenameSymbolAction ());
-
-        // Ins/Ovr toggle
-        // Действие переключения режима
-        var toggle_overwrite = new SimpleAction ("toggle-overwrite", null);
-        toggle_overwrite.activate.connect (() => {
-            // Переключаем встроенное свойство SourceView
-            var win = active_window as Iide.Window;
-            if (win != null) {
-                var view = win.get_active_source_view ();
-                if (view != null) {
-                    view.overwrite = !view.overwrite;
-                }
-            }
-        });
-        simple_action_group.add_action (toggle_overwrite);
-        set_accels_for_action ("editor.toggle-overwrite", { "Insert" });
+        action_manager.register_action (this, new ToggleOverwriteAction ());
+        // Мёртвый SimpleAction toggle-overwrite отсюда удалён: его группа
+        // (simple_action_group) никуда не вставлялась, а акселератор на Insert
+        // на уровне приложения перехватывал бы клавишу в VTE/диалогах.
+        // Нативный per-view Insert у GtkSource.View остаётся; переключатель —
+        // кнопка в оконном статус-баре + этот экшен (попадёт в палитру команд).
     }
 
     public Iide.SettingsService get_settings () {
@@ -774,6 +763,32 @@ private class Iide.ShowFindBarAction : Iide.AppAction {
             if (text_view != null) {
                 text_view.show_search_bar ();
             }
+        }
+    }
+}
+
+private class Iide.ToggleOverwriteAction : Iide.AppAction {
+    public override string id { get { return "toggle-overwrite"; } }
+    public override string name { get { return _("Toggle Insert/Overwrite"); } }
+    public override string? description { get { return _("Toggle overwrite mode in the focused editor"); } }
+    public override string? icon_name { get { return "zoom-original-symbolic"; } }
+    public override string? category { get { return "Edit"; } }
+    // Акселератора на Insert намеренно нет: на уровне приложения он перехватывал
+    // бы клавишу в VTE/диалогах; нативный per-view Insert GtkSource.View работает.
+    public override string? default_shortcut { get { return null; } }
+
+    public override bool can_execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        var win = app ? .active_window as Iide.Window;
+        return win != null && win.focused_editor != null;
+    }
+
+    public override void execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        var win = app ? .active_window as Iide.Window;
+        var view = win ? .focused_editor;
+        if (view != null) {
+            view.source_view.overwrite = !view.source_view.overwrite;
         }
     }
 }

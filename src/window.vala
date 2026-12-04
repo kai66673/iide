@@ -39,6 +39,9 @@ public class Iide.Window : Panel.DocumentWorkspace {
     private DiagnosticsPanel panel_widget_diagnostics;
     private string app_error_icon_name;
 
+    // Бывшая per-editor строка статуса, ставшая общим статус-баром окна
+    private WindowEditorStatusBar editor_bar;
+
     private BasePanel[] panel_widgets;
 
     public GLib.File project_root { get; construct set; }
@@ -188,6 +191,64 @@ public class Iide.Window : Panel.DocumentWorkspace {
         var dap_toolbar = new DapToolbar (this.session);
         header.pack_end (dap_toolbar);
 
+        // libpanel сам НЕ переводит фокус при смене вкладки фрейма: клик по
+        // вкладке оставляет фокус на таббаре, ставший видимым редактор не
+        // «активируется» (и оконный статус-бар остаётся таргетиться на
+        // невидимую вкладку). Все фреймы (грид + доки) создаются через сигнал
+        // create-frame (цепочка: dock [template cb] → workspace signal →
+        // vclass default). Аккуумлятор first-wins: подключённый обработчик
+        // отменяет дефолт, поэтому здесь точно повторяется разбор
+        // panel_document_workspace_real_create_frame (1.10.4) + навеска хука.
+        create_frame.connect ((position) => {
+            var frame = new Panel.Frame ();
+            if (position.area == Panel.Area.CENTER) {
+                frame.set_header (new Panel.FrameTabBar ());
+            } else {
+                frame.set_header (new Panel.FrameSwitcher ());
+            }
+
+            // unowned-копия указателя в замыкании: strong-захват frame создал
+            // бы цикл (сигнал frame владеет замыканием, замыкание — frame)
+            unowned Panel.Frame hooked_frame = frame;
+            hooked_frame.notify["visible-child"].connect (() => {
+                // Смена видимого таба: активируем ставший видимым редактор
+                // (фокус → focus-in → ре-таргет оконного статус-бара).
+                // В доках TextView не живут — фильтр по типу покрывает и это,
+                // и пустеющий при закрытии таба фрейм (visible-child = null).
+                var editor = hooked_frame.get_visible_child () as TextView;
+                if (editor != null) {
+                    editor.view_grab_focus ();
+                }
+            });
+
+            // Клик по УЖЕ выбранной вкладке ничего в libpanel/adw не меняет:
+            // в adw-tab-box.c handle_click для selected-таба не трогает
+            // selected_page (ни notify, ни нашего хука) и фокус в контент не
+            // уводит — оконный бар оставался таргетиться на редактор другого
+            // фрейма. Хватим press' по шапке фрейма (capture, до жестов adw) и
+            // активируем видимый редактор этого фрейма.
+            // Захватов в замыкании нет вообще: фрейм достаётся из target'а
+            // события (controller владеет header — strong-захват header'а в
+            // замыкании дал бы цикл).
+            var header_click = new Gtk.GestureClick ();
+            header_click.set_propagation_phase (Gtk.PropagationPhase.CAPTURE);
+            // unowned-копия жеста в замыкании: strong-захват жеста дал бы цикл
+            // (header владеет жестом, обработчик жеста — замыканием)
+            unowned Gtk.GestureClick header_gesture = header_click;
+            header_click.pressed.connect ((n_press, x, y) => {
+                var hdr = header_gesture.get_widget ();
+                var frame_of_press = hdr.get_ancestor (typeof (Panel.Frame)) as Panel.Frame;
+                var editor = frame_of_press ? .get_visible_child () as TextView;
+                if (editor != null) {
+                    editor.view_grab_focus ();
+                }
+                // состояние не захватываем — adw сам разберётся с tab'ом
+            });
+            frame.get_header ().add_controller (header_click);
+
+            return frame;
+        });
+
         create_panels ();
 
         // Восстанавливаем виджеты из сохранённого layout
@@ -199,6 +260,16 @@ public class Iide.Window : Panel.DocumentWorkspace {
 
         setup_lsp_status ();
         setup_global_diag_widget ();
+
+        // Крошки/поиск/диагностика/INS-OVR/позиция — теперь один бар на всё окно.
+        // Нюанс PanelStatusbar (проверено на 1.10.4 по исходникам): вопреки
+        // docstring «выше приоритет = ближе к началу», цикл вставки раскладывает
+        // prefix'ы слева направо по ВОЗРАСТАНИЮ приоритета (LSP=100 оказывается
+        // правее глобальной диагностики=50). Чтобы бар встал ПОСЛЕ обоих
+        // индикаторов и растянулся до правого края, приоритет должен быть
+        // больше их обоих — берём 150.
+        editor_bar = new WindowEditorStatusBar (this);
+        statusbar.add_prefix (150, editor_bar);
 
         repair_empty_areas ();
         setup_switch_document_controller ();
@@ -611,6 +682,74 @@ public class Iide.Window : Panel.DocumentWorkspace {
             return null;
 
         return (active_widget as TextView);
+    }
+
+    // =====================================================================
+    // статус-бар окна (WindowEditorStatusBar): цель — редактор в фокусе.
+    // TextView дергает эти методы напрямую (session.window — weak, утечек нет),
+    // фильтр по active_view не даёт НЕактивным редакторам (соседние сплиты)
+    // переписывать бар
+    // =====================================================================
+
+    public void on_editor_focus_in (TextView tv) {
+        editor_bar.set_target (tv);
+    }
+
+    // Цель оконного статус-бара — редактор в фокусе (для экшена app.toggle-overwrite)
+    public unowned Iide.TextView ? focused_editor {
+        get { return editor_bar.active_view; }
+    }
+
+    public void on_editor_destroyed (TextView tv) {
+        editor_bar.clear_if (tv);
+        // Вкладка ещё в процессе закрытия и сетка её «не забыла» —
+        // переназначаем цель в конце текущей итерации главного цикла
+        Idle.add (() => {
+            if (editor_bar.active_view == null) {
+                var next = get_active_text_view ();
+                if (next != null) {
+                    editor_bar.set_target (next);
+                }
+            }
+            return Source.REMOVE;
+        });
+    }
+
+    public void editor_status_position (TextView tv) {
+        if (editor_bar.active_view == tv) {
+            editor_bar.show_position (tv.get_last_position ());
+        }
+    }
+
+    public void editor_status_crumbs (TextView tv, Gee.List<SourceNodeItem?> crumbs) {
+        if (editor_bar.active_view == tv) {
+            editor_bar.show_crumbs (crumbs);
+        }
+    }
+
+    public void editor_status_overwrite (TextView tv) {
+        if (editor_bar.active_view == tv) {
+            editor_bar.show_mode (tv.source_view.overwrite);
+        }
+    }
+
+    public void editor_status_diagnostics (TextView tv) {
+        if (editor_bar.active_view == tv) {
+            editor_bar.replay_diagnostics (tv);
+        }
+    }
+
+    public void open_editor_find (TextView tv) {
+        editor_bar.show_find (tv);
+    }
+
+    // true, если поиск был открыт и цель поиска — этот редактор (Esc погашен)
+    public bool close_editor_find (TextView tv) {
+        if (editor_bar.is_find_open && editor_bar.active_view == tv) {
+            editor_bar.hide_find ();
+            return true;
+        }
+        return false;
     }
 
     private void setup_lsp_status () {

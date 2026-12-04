@@ -13,7 +13,7 @@ iide_sources = [
     'Widgets/TextView/BreadcrumbsBar.vala',
     'Widgets/TextView/FindBar.vala',
     'Widgets/TextView/DiagnosticsBar.vala',
-    'Widgets/TextView/EditorStatusBar.vala',
+    'Widgets/TextView/WindowEditorStatusBar.vala',
     'Widgets/TextView/LspCompletionProvider.vala',
     'Widgets/TextView/CodeActionsPopup.vala',
     'Widgets/TextView/RenamePreviewDialog.vala',

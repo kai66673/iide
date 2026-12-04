@@ -2,7 +2,9 @@ public class Iide.BreadcrumbFileSegment : Gtk.Box {
     private GLib.File file;
     private bool is_file;
     private Gtk.MenuButton button;
-    private SourceView source_view;
+    // unowned: сегменты оконного статус-бара пересоздаются при смене цели,
+    // strong-поле пинновало бы редактор до ближайшего пересоздания (теория из fix-leaks)
+    private unowned SourceView source_view;
 
     // popover владеет button; поле нужно, чтобы обработчик не захватывал
     // локальную переменную strong-блоком (пинновал сегмент и весь редактор)
@@ -93,7 +95,7 @@ public class Iide.BreadcrumbFileSegment : Gtk.Box {
 }
 
 public class Iide.BreadcrumbSymbolSegment : Gtk.Box {
-    private SourceView source_view;
+    private unowned SourceView source_view; // см. комментарий к BreadcrumbFileSegment
     private Gtk.MenuButton button;
     private SourceNodeItem current_item;
 
@@ -155,11 +157,11 @@ public class Iide.BreadcrumbSymbolSegment : Gtk.Box {
 public class Iide.BreadcrumbsBar : Gtk.Box {
     private Gtk.Box path_box; // Относительный путь: Проект > src > main.vala
     private Gtk.Box scope_box; // LSP-структура: MyClass > my_method
-    private SourceView source_view;
 
-    public BreadcrumbsBar (SourceView source_view) {
+    // Виджет не привязан к редактору: цель передаётся в каждый update —
+    // бар один на окно и пересобирается при смене активного редактора.
+    public BreadcrumbsBar () {
         Object (orientation: Gtk.Orientation.HORIZONTAL, spacing: 0);
-        this.source_view = source_view;
         add_css_class ("breadcrumbs-bar");
 
         path_box = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 0);
@@ -175,7 +177,20 @@ public class Iide.BreadcrumbsBar : Gtk.Box {
         append (scope_box);
     }
 
-    public void update_file_path (GLib.File file, GLib.File project_root) {
+    public void clear_all () {
+        update_file_path_internal (null, null, null);
+        update_breadcrumbs_internal (null, null);
+    }
+
+    public void update_file_path (SourceView view, GLib.File file, GLib.File project_root) {
+        update_file_path_internal (view, file, project_root);
+    }
+
+    public void update_breadcrumbs (SourceView view, Gee.List<SourceNodeItem?>? crumbs) {
+        update_breadcrumbs_internal (view, crumbs);
+    }
+
+    private void update_file_path_internal (SourceView ? view, GLib.File ? file, GLib.File ? project_root) {
         var child = path_box.get_first_child ();
         while (child != null) {
             var next = child.get_next_sibling ();
@@ -183,9 +198,13 @@ public class Iide.BreadcrumbsBar : Gtk.Box {
             child = next;
         }
 
+        if (view == null || file == null || project_root == null) {
+            return;
+        }
+
         string relative_path = project_root.get_relative_path (file);
 
-        var segment = new BreadcrumbFileSegment (source_view, file, true);
+        var segment = new BreadcrumbFileSegment (view, file, true);
         path_box.append (segment);
 
         if (relative_path == null) {
@@ -194,7 +213,7 @@ public class Iide.BreadcrumbsBar : Gtk.Box {
 
         var current_file = file.get_parent ();
         while (current_file.get_path () != project_root.get_path ()) {
-            var dir_segment = new BreadcrumbFileSegment (source_view, current_file, false);
+            var dir_segment = new BreadcrumbFileSegment (view, current_file, false);
             path_box.prepend (dir_segment);
             current_file = current_file.get_parent ();
             if (current_file == null)
@@ -202,7 +221,7 @@ public class Iide.BreadcrumbsBar : Gtk.Box {
         }
     }
 
-    public void update_breadcrumbs (Gee.List<SourceNodeItem?> crumbs) {
+    private void update_breadcrumbs_internal (SourceView ? view, Gee.List<SourceNodeItem?>? crumbs) {
         // Очистка контейнера
         var child = scope_box.get_first_child ();
         while (child != null) {
@@ -211,8 +230,12 @@ public class Iide.BreadcrumbsBar : Gtk.Box {
             child = next;
         }
 
+        if (view == null || crumbs == null) {
+            return;
+        }
+
         foreach (var crumb in crumbs) {
-            var ts_segment = new BreadcrumbSymbolSegment (source_view, crumb);
+            var ts_segment = new BreadcrumbSymbolSegment (view, crumb);
             scope_box.append (ts_segment);
         }
     }

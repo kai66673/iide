@@ -294,3 +294,16 @@ button.error image {
 sourceview lines.active-debug-line {
     background-color: rgba(225, 32, 77, 0.889);
 }
+
+/* Строка редактора в статус-баре окна (WindowEditorStatusBar).
+   panelstatusbar по умолчанию min-height 24px и font-size 0.9em; сам бар не
+   является sourceview-роднителем, поэтому старые селекторы сюда не дотягиваются.
+   Строку поиска поджимаем к той же высоте: Gtk.Stack vhomogeneous меряет обе
+   страницы (крошки и поиск) всегда, и иначе статус-бар окна раздут постоянно,
+   а не только когда поиск открыт. */
+panelstatusbar .editor-status-bar .editor-find-bar entry,
+panelstatusbar .editor-status-bar .editor-find-bar button {
+    min-height: 24px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+}
