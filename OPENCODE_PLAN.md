@@ -1,0 +1,118 @@
+# План: инструментальная панель OpenCode в iide
+
+Цель — нативная AI-панель в доке iide: виртуальный список айтемов чата
+(GtkListView) + поле промпта, поверх HTTP API `opencode serve` (v2).
+Стратегия поэтапная: быстрый TUI-хостинг (A) → сервисный слой + действия (C) →
+полноценный нативный чат (B). Нативный UI — основной результат.
+
+Ветка: `feature-opencode`.
+
+## Проверенные факты (opencode v2.4.5, экспресс-проверки curl)
+
+- **Запуск сервера**: `opencode serve --port 0` → в stdout строки
+  `server listening on http://127.0.0.1:<порт>` и `server password <сгенерированный>`.
+  Порт автовыбираемый, адрес только 127.0.0.1.
+- **Auth**: HTTP Basic. Валиден вариант «любой непустой username + пароль»
+  (например `opencode:<пароль>`). Пустой username — 401.
+  Пароль можно задать самому через env `OPENCODE_SERVER_PASSWORD` (тогда
+  парсить stdout для пароля не нужно, URL всё равно парсим из stdout).
+- **Location-scoped API**: сервер привязан к cwd процесса
+  (`"location":{"directory":...}` в ответах) → спавн с `cwd = корень проекта`.
+- **Сессии/промпт**:
+  - `POST /api/session` с `{}` → `{"data":{"id":"ses_...", "projectID":..., "cost":..., "tokens":...}}`
+  - `POST /api/session/{sid}/prompt` телом **`{"text":"..."}`**
+    (старый v1-формат `{"parts":[...]}` больше НЕ принимается:
+    `InvalidRequestError: Missing key at ["text"]`).
+  - Ответ prompt — user-сообщение `msg_...` с `"delivery":"steer"`.
+- **События**: `GET /api/event` — SSE:
+  - первый кадр `type:"server.connected"` c `data.stream` (ID стрима);
+  - кадры `data: {json}`, комментарим-строки `: heartbeat` между ними;
+  - типы: `session.execution.started/succeeded`, `session.text.delta`,
+    `session.usage.updated`, `session.tool.*`, `permission.asked`, и т.д.;
+  - durable-события несут `durable:{aggregateID, seq, version}` — основа для
+    ресинхронизации после обрыва;
+  - есть массовые « bootstrap»-события при подключении
+    (`integration.updated`, `provider.updated`, `model.updated`, ...).
+- **Прочее**: `GET /api/model` пуст без настроенных провайдеров — селектор
+  моделей берём из сервера; `GET /api/agent` отдаёт агентов (build и т.д.);
+  `GET /api/info` — version/pid/urls; общий фоновый сервис (порт 4096) требует
+  неизвестный нам пароль → **в iide используем выделенный `serve` на окно**.
+
+## Архитектура
+
+### Слой сервисов — `src/Services/OpenCode/` (новые файлы)
+
+| Класс | Ответственность |
+|---|---|
+| `OpenCodeServer` | Жизненный цикл `opencode serve`: поиск бинаря (`find_program_in_path` + override из GSchema — у пользователя opencode живёт в mise); спавн `serve --port 0` через `SubprocessLauncher` (cwd=проект, env `OPENCODE_SERVER_PASSWORD=<random>`); парсинг URL из stdout-пайпа; health-check `GET /api/info`; SIGTERM при закрытии окна; авторестарт с backoff. Паттерны спавна/стримов — как `Services/JsonRpc/RpcProcess.vala` |
+| `OpenCodeClient` | libsoup3-обёртка REST: info, create/list/get session, prompt, interrupt, models/agents, permission reply. Весь JSON только здесь (Experimental API → lenient-парсинг, неизвестные поля пропускаем) |
+| `OpenCodeEventStream` | Долгоживущий `GET /api/event`: потоковый SoupMessage, парсинг `data:`, heartbeat-таймауты, автопереподключение, типизированные сигналы |
+| `OpenCodeChatModel` | `Gio.ListStore` запечатанных айтемов: `UserItem`, `AssistantTextItem` (стриминг delta-буфера), `ReasoningItem`, `ToolCallItem` (машина состояний input-streaming→running→success/failed), `PermissionItem`, `StatusItem`, `UsageItem`. Заполнение из SSE + replay истории через `GET /api/session/{sid}/message` |
+
+Регистрация сервиса: свойство `opencode_service` в `WindowSession`
+(по образцу `dap_service`).
+
+### Слой UI — `src/Widgets/Panels/OpenCode/` (новые файлы)
+
+- `OpenCodePanel : BasePanel` — initial_pos = `Panel.Area.END`,
+  `panel_id()` = `"OpenCodePanel"`; добавить в массив панелей
+  `window.vala` (~строка 558–569)
+- `ChatView` — `GtkListView` + `GtkSignalListItemFactory`, разные шаблоны
+  айтемов (бабл юзера; текст ассистента selectable-label → позже markdown;
+  reasoning collapsible; tool-call expander с input/output и статусом;
+  permission-айтем с кнопками once/always/reject; разделители шагов).
+  Стриминг — `items_changed` по одному айтему, без полной ревалидации
+- `PromptInput` — GtkSourceView; Enter=отправить, Shift+Enter=newline;
+  кнопка interrupt; чекбоксы «приложить активный файл/выделение»
+  (`Prompt.FileAttachment` в схеме); комбобоксы модели/агента
+- Сессии: toolbar «новая сессия» + popover истории (`GET /api/session`);
+  текущую сессию хранить в `.iide/workspace.json`
+
+### Инфраструктура
+
+- `src/meson.build`: `dependency('soup-3.0')` (в системе 3.8.1 + Vala-vapi есть)
+  + новые файлы в `iide_sources`
+- GSchema (`data/`): `opencode-enabled`, `opencode-binary-path`,
+  `opencode-auto-start` + секция в `PreferencesDialog`
+- Экшены через `AppActionsManager`: открыть панель, новый чат,
+  «объяснить/рефакторинг выделение»
+
+## Фазы
+
+1. **M1 (M)** — `OpenCodeServer` + `OpenCodeClient` + `OpenCodeEventStream` +
+   панель «пузырьки + ввод»: уже полноценно пользуемся
+2. **M2 (M)** — полный набор айтемов (tool-calls, reasoning, permissions,
+   usage), replay истории, переключение/история сессий, селектор модели/агента
+3. **M3 (M+)** — IDE-интеграции: клик по tool-call → открыть файл в редакторе;
+   `GET /api/session/{sid}/diff` → diff-просмотр; контекстные экшены
+   «Объяснить/Рефакторинг выделение»; «Исправить диагностику» через
+   `DiagnosticsService`
+4. **В любое время (полдня)** — fallback-вкладка TUI в VTE: по образцу
+   `Widgets/ToolViews/TerminalView.vala`, но спавнит
+   `opencode --server <URL нашего сервера>` (общий сервер с нативной панелью)
+
+## Риски
+
+- **Experimental API** — схема менялась между минорками (в OpenAPI даже имена
+  вида `Event.VersionEncoded_<hash>`): вся десериализация в `OpenCodeClient`,
+  lenient-парсинг, пиннинг dev-версии 2.4.5, smoke-тест `/api/info`
+- **Обрыв SSE** — events имеют `durable.seq`: replay поseq-ам после
+  переподключения (механику уточнить в M1)
+- **Многооконность** — один `serve` на окно/проект (общий фоновый сервис
+  недоступен из-за неизвестного пароля); обе вкладки окна (натив+TUI) делят
+  свой сервер
+
+## Чек-лист файлов
+
+- [ ] `src/Services/OpenCode/OpenCodeServer.vala` (новый)
+- [ ] `src/Services/OpenCode/OpenCodeClient.vala` (новый)
+- [ ] `src/Services/OpenCode/OpenCodeEventStream.vala` (новый)
+- [ ] `src/Services/OpenCode/OpenCodeChatModel.vala` (новый)
+- [ ] `src/Widgets/Panels/OpenCode/OpenCodePanel.vala` (новый)
+- [ ] `src/Widgets/Panels/OpenCode/ChatView.vala` (новый)
+- [ ] `src/Widgets/Panels/OpenCode/PromptInput.vala` (новый)
+- [ ] `src/Services/WindowSession.vala` — поле `opencode_service`
+- [ ] `src/window.vala` — панель в список (~558–569)
+- [ ] `src/meson.build` — soup-3.0 + новые файлы
+- [ ] `data/*.gschema.xml` — новые ключи + `SettingsService`
+- [ ] (опция) fallback-TUI вкладка
