@@ -9,6 +9,9 @@ meson-info/
 .clangd
 compile_commands.json
 
+# Локальное состояние OpenCode-сессии проекта (пишет OpenCodeService)
+.iide/opencode.json
+
 # Генерируемые дампы репозитория (см. AGENTS.md: не грепать и не читать как исходники)
 repomix-output.*
 

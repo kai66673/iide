@@ -144,5 +144,6 @@
 - [x] `data/*.gschema.xml` — новые ключи + `SettingsService`
 - [x] `PreferencesDialog` — страница OpenCode (вкл/автостарт/путь к бинарю)
 - [x] Экшены: `show-opencode-panel`, `opencode-new-chat` (без дефолтных клавиш)
-- [ ] Сессии: popover истории (фильтр по projectID!), текущая сессия в `.iide/workspace.json`
+- [x] Состояние сессии: `.iide/opencode.json` (отдельный файл, не workspace.json), запись при смене сессии
+- [ ] Сессии: popover истории (фильтр по projectID!), replay через `GET /api/session/{sid}/message`
 - [ ] (опция) fallback-TUI вкладка

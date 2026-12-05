@@ -39,7 +39,7 @@ There is no test suite, linter, or typecheck step — **compilation is the only 
 - `symbols/` — icon/symbol resources (generated at build time, see Build quirks)
 - `src/icons/`, `src/fonts/` — embedded mimetype icons / font, bundled via `src/iide.gresource.xml` (distinct from `symbols/`)
 - `po/` — gettext translations
-- `.iide/` — per-project session config: `workspace.json` (tabs/session, written by `ProjectManager`) and `lsp.json` (per-project LSP overrides, deep-merged over the default matrix in `LanguageRegistry.load_project_lsp_matrix`). Bookmarks are **in-memory only** — not persisted (the README's claim of a `bookmarks.json` is stale; no code writes it).
+- `.iide/` — per-project session config: `workspace.json` (tabs/session, written by `ProjectManager`), `lsp.json` (per-project LSP overrides, deep-merged over the default matrix in `LanguageRegistry.load_project_lsp_matrix`), and `opencode.json` (current OpenCode session id, written by `OpenCodeService` on every session change; gitignored in this repo). Bookmarks are **in-memory only** — not persisted (the README's claim of a `bookmarks.json` is stale; no code writes it).
 
 ## Build directory naming
 

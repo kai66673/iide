@@ -15,6 +15,7 @@ public enum Iide.OpenCodeState {
 public class Iide.OpenCodeService : GLib.Object {
     private const string LOG_DOMAIN = "OPENCODE";
     private const int START_TIMEOUT_MS = 20000;
+    private const string SESSION_FILE_NAME = "opencode.json"; // в каталоге .iide/
 
     private weak WindowSession session;
     private weak LoggerService logger;
@@ -89,6 +90,8 @@ public class Iide.OpenCodeService : GLib.Object {
                 break;
             }
         });
+
+        load_persisted_session ();
     }
 
     // ---------------------------------------------------------------
@@ -160,10 +163,23 @@ public class Iide.OpenCodeService : GLib.Object {
             }
             current_session_id = sid;
             chat_model.attach_session (sid);
+            persist_session ();
         }
         chat_model.add_user_message (trimmed);
         set_state (OpenCodeState.BUSY);
         bool ok = yield client.send_prompt (current_session_id, trimmed);
+        if (!ok) {
+            // ID мог достаться от прежнего запуска opencode (сессии хранятся в
+            // глобальном стораже) или оказаться валидным для другого сервера —
+            // пересоздаём сессию один раз и повторяем отправку
+            var fresh_sid = yield client.create_session ();
+            if (fresh_sid != null) {
+                current_session_id = fresh_sid;
+                chat_model.attach_session (fresh_sid);
+                persist_session ();
+                ok = yield client.send_prompt (fresh_sid, trimmed);
+            }
+        }
         if (!ok) {
             if (_state == OpenCodeState.BUSY) {
                 set_state (OpenCodeState.CONNECTED);
@@ -175,6 +191,7 @@ public class Iide.OpenCodeService : GLib.Object {
     public void new_conversation () {
         current_session_id = "";
         chat_model.new_conversation ();
+        persist_session ();
     }
 
     public async void interrupt_current () {
@@ -186,6 +203,68 @@ public class Iide.OpenCodeService : GLib.Object {
     // ---------------------------------------------------------------
     // Вспомогательные
     // ---------------------------------------------------------------
+
+    // ---------------------------------------------------------------
+    // Сохранение/восстановление: .iide/opencode.json
+    // (отдельно от workspace.json — по образцу lsp.json; запись сразу при
+    // смене сессии, чтобы пережить падение приложения)
+    // ---------------------------------------------------------------
+
+    private GLib.File session_state_file () {
+        return session.get_iide_dir ().get_child (SESSION_FILE_NAME);
+    }
+
+    private void load_persisted_session () {
+        var file = session_state_file ();
+        if (!file.query_exists (null)) {
+            return;
+        }
+        try {
+            uint8[] contents;
+            file.load_contents (null, out contents, null);
+            var parser = new Json.Parser ();
+            parser.load_from_data ((string) contents, -1);
+            var root = parser.get_root ();
+            if (root == null || root.get_node_type () != Json.NodeType.OBJECT) {
+                return;
+            }
+            var obj = root.get_object ();
+            var node = obj.has_member ("session_id") ? obj.get_member ("session_id") : null;
+            if (node == null || node.get_value_type () != typeof (string)) {
+                return;
+            }
+            var sid = node.get_string ();
+            if (sid != null && sid != "") {
+                current_session_id = sid;
+                chat_model.attach_session (sid);
+                chat_model.add_note (_("Продолжаем прежнюю сессию OpenCode"));
+                logger.info (LOG_DOMAIN, "Восстановлена сессия из .iide/opencode.json: " + sid);
+            }
+        } catch (GLib.Error e) {
+            logger.warning (LOG_DOMAIN, "Не удалось прочитать .iide/opencode.json: " + e.message);
+        }
+    }
+
+    private void persist_session () {
+        var builder = new Json.Builder ();
+        builder.begin_object ();
+        builder.set_member_name ("session_id");
+        builder.add_string_value (current_session_id);
+        builder.end_object ();
+        var generator = new Json.Generator ();
+        generator.root = builder.get_root ();
+        var json = generator.to_data (null);
+
+        try {
+            var dir = session.get_iide_dir ();
+            if (!dir.query_exists (null)) {
+                dir.make_directory_with_parents (null);
+            }
+            session_state_file ().replace_contents (json.data, null, false, FileCreateFlags.NONE, null);
+        } catch (GLib.Error e) {
+            logger.warning (LOG_DOMAIN, "Не удалось записать .iide/opencode.json: " + e.message);
+        }
+    }
 
     private void set_state (OpenCodeState s) {
         if (_state != s) {
