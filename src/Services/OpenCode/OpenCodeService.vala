@@ -109,6 +109,10 @@ public class Iide.OpenCodeService : GLib.Object {
         });
 
         load_persisted_session ();
+
+        chat_model.permission_reply_requested.connect ((request_id, decision) => {
+            reply_permission.begin (request_id, decision);
+        });
     }
 
     // ---------------------------------------------------------------
@@ -239,6 +243,7 @@ public class Iide.OpenCodeService : GLib.Object {
             return;
         }
         chat_model.replay (parts);
+        restore_pending_permissions (current_session_id);
     }
 
     // Список сессий этого проекта: сервер отдаёт глобальный список,
@@ -289,12 +294,24 @@ public class Iide.OpenCodeService : GLib.Object {
         } else {
             chat_model.replay (parts);
         }
+        restore_pending_permissions (sid);
         return true;
     }
 
     public async void interrupt_current () {
         if (current_session_id != "" && _state == OpenCodeState.BUSY) {
             yield client.interrupt_session (current_session_id);
+        }
+    }
+
+    private async void reply_permission (string request_id, string decision) {
+        if (current_session_id == "" || request_id == "") {
+            return;
+        }
+        bool ok = yield client.reply_permission (current_session_id, request_id, decision);
+        chat_model.mark_permission_replied (request_id, ok ? "sent" : "failed");
+        if (!ok) {
+            logger.warning (LOG_DOMAIN, "Не удалось отправить решение по разрешению " + request_id);
         }
     }
 
@@ -361,6 +378,16 @@ public class Iide.OpenCodeService : GLib.Object {
             session_state_file ().replace_contents (json.data, null, false, FileCreateFlags.NONE, null);
         } catch (GLib.Error e) {
             logger.warning (LOG_DOMAIN, "Не удалось записать .iide/opencode.json: " + e.message);
+        }
+    }
+
+    // Незакрытые permission-запросы сессии — показываем их в чате заново
+    // (сервер держит запрос до ответа, но событие permission.asked при
+    // переподключении не переигрывается)
+    private async void restore_pending_permissions (string sid) {
+        var perms = yield client.list_permissions (sid);
+        foreach (var p in perms) {
+            chat_model.add_permission (p);
         }
     }
 

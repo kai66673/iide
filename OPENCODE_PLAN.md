@@ -134,6 +134,24 @@
   недоступен из-за неизвестного пароля); обе вкладки окна (натив+TUI) делят
   свой сервер
 
+## OpenAPI: точные контракты (serve отдаёт /openapi.json, 2.4.5: 166 путей, 593 схемы)
+
+- Схемы событий названы именем типа (`session.tool.called` и т.п., всего 58).
+- Tool-события, id вызова = `data.id`, имя только в `input.started` (`data.name`):
+  `input.started{name}` → `input.delta{delta}` → `input.ended{text}` →
+  `called{input,executed}` → `progress{metadata}` → `success{content[],metadata}` /
+  `failed{error{type,message,status},content[]}`. Живой прогон подтвердил цепочку.
+- ToolState в истории сообщений: `status: streaming|running|completed|error`
+  + `input` — `completed` нормализуем в `success`.
+- Permission: событие `permission.asked{sessionID,id,action,resources[],save[],metadata,source,message}`;
+  ответ — `POST /api/session/{sid}/permission/{requestID}/reply {"decision":once|always|reject, message?}`;
+  незакрытые — `GET /api/session/{sid}/permission`. В live-прогоне build-агент
+  разрешение не спросил (external read разрешён политикой) — REST-формы из OpenAPI.
+- Prompt body не только `text`: идемпотентный `id` (ретраи безопасны), `files`
+  (`PromptInput.FileAttachment` — готовая почва для M3 «приложить файл»),
+  `agents`, `skills`, `metadata`, `delivery`, `resume`.
+- Риск «Experimental API» сильно смягчается: схема лежит прямо на сервере.
+
 ## Чек-лист файлов
 
 - [x] `src/Services/OpenCode/OpenCodeServer.vala` (новый)
@@ -152,4 +170,6 @@
 - [x] Экшены: `show-opencode-panel`, `opencode-new-chat` (без дефолтных клавиш)
 - [x] Состояние сессии: `.iide/opencode.json` (отдельный файл, не workspace.json), запись при смене сессии
 - [x] Сессии: popover истории (фильтр location.directory/projectID), replay через `GET /api/session/{sid}/message` (сортировка по time.created)
+- [x] Tool-calls: точные контракты из OpenAPI + live-прогон; input-стримминг (input_text), состояния, детали в expander
+- [x] Permissions: `permission.asked` → айтем с кнопками once/always/reject, `reply` REST, восстановление незакрытых через `GET .../permission`
 - [ ] (опция) fallback-TUI вкладка

@@ -279,6 +279,11 @@ public class Iide.OpenCodePanel : BasePanel {
             .opencode-panel .chat-tool-error > label:first-child {
                 color: @error_color;
             }
+            .opencode-panel .chat-permission {
+                border: 1px solid alpha (@warning_color, 0.5);
+                border-radius: 8px;
+                padding: 8px 10px;
+            }
         """);
         add_provider_to_display_for_opencode (
             Gdk.Display.get_default (),

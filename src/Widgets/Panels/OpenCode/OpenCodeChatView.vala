@@ -66,6 +66,7 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         var tool_item = it as ChatToolItem;
         var status_item = it as ChatStatusItem;
         var usage_item = it as ChatUsageItem;
+        var perm_item = it as ChatPermissionItem;
 
         if (user_item != null) {
             box.append (make_bubble (user_item.text, "chat-user-bubble", Gtk.Align.END));
@@ -77,6 +78,8 @@ public class Iide.OpenCodeChatView : Gtk.Box {
             }
         } else if (tool_item != null) {
             box.append (make_tool_row (tool_item));
+        } else if (perm_item != null) {
+            box.append (make_permission_row (perm_item));
         } else if (status_item != null) {
             var label = new Gtk.Label (status_item.label);
             label.add_css_class ("chat-meta");
@@ -135,7 +138,13 @@ public class Iide.OpenCodeChatView : Gtk.Box {
             expander.add_css_class ("chat-tool-error");
         }
 
-        var details_label = new Gtk.Label (item.details == "" ? "—" : item.details);
+        var details_text = "";
+        if (item.input_text != "") {
+            details_text += "INPUT:\n" + item.input_text + "\n\n";
+        }
+        details_text += item.details == "" ? "—" : item.details;
+
+        var details_label = new Gtk.Label (details_text);
         details_label.wrap = true;
         details_label.wrap_mode = Pango.WrapMode.CHAR;
         details_label.xalign = 0;
@@ -153,6 +162,60 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         expander.set_child (details_scroll);
 
         return expander;
+    }
+
+    private Gtk.Widget make_permission_row (ChatPermissionItem item) {
+        var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 6);
+        box.add_css_class ("chat-permission");
+
+        var head_text = "🔐 " + item.action;
+        if (item.resources != "") {
+            head_text += ": " + item.resources;
+        }
+        var head = new Gtk.Label (head_text);
+        head.wrap = true;
+        head.xalign = 0;
+        head.selectable = true;
+        head.add_css_class ("title-4");
+        box.append (head);
+
+        if (item.message != "") {
+            var msg = new Gtk.Label (item.message);
+            msg.wrap = true;
+            msg.xalign = 0;
+            msg.selectable = true;
+            msg.add_css_class ("dim-label");
+            box.append (msg);
+        }
+
+        if (item.state == "pending" || item.state == "failed") {
+            var buttons = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 6);
+            var once = new Gtk.Button.with_label (_("Однократно"));
+            var always = new Gtk.Button.with_label (_("Всегда"));
+            always.add_css_class ("suggested-action");
+            var reject = new Gtk.Button.with_label (_("Отклонить"));
+            reject.add_css_class ("destructive-action");
+            once.clicked.connect (() => model.permission_reply_requested (item.request_id, "once"));
+            always.clicked.connect (() => model.permission_reply_requested (item.request_id, "always"));
+            reject.clicked.connect (() => model.permission_reply_requested (item.request_id, "reject"));
+            buttons.append (once);
+            buttons.append (always);
+            buttons.append (reject);
+            box.append (buttons);
+            if (item.state == "failed") {
+                var err = new Gtk.Label (_("Отправка ответа не удалась — попробуйте снова"));
+                err.xalign = 0;
+                err.add_css_class ("dim-label");
+                box.append (err);
+            }
+        } else if (item.state == "sent") {
+            var sent = new Gtk.Label (_("Ответ отправлен"));
+            sent.xalign = 0;
+            sent.add_css_class ("dim-label");
+            box.append (sent);
+        }
+
+        return box;
     }
 
     // -------------------------------------------------------------------

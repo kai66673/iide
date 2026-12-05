@@ -24,9 +24,18 @@ public class Iide.OpenCodeHistoryPart : GLib.Object {
     public bool is_reasoning { get; set; default = false; }
     public string title { get; set; default = ""; }   // для tool
     public string state { get; set; default = ""; }   // для tool
+    public string input_text { get; set; default = ""; } // аргументы tool из истории
     public string details { get; set; default = ""; } // сырой JSON part у tool
     public int64 time_created { get; set; default = 0; }
     public int seq { get; set; default = 0; }         // исходный порядок при тайт-стивах
+}
+
+// Незакрытый permission-запрос из GET /api/session/{sid}/permission
+public class Iide.OpenCodePermissionInfo : GLib.Object {
+    public string request_id { get; set; default = ""; }
+    public string action { get; set; default = ""; }
+    public string resources { get; set; default = ""; }
+    public string message { get; set; default = ""; }
 }
 
 public class Iide.OpenCodeClient : GLib.Object {
@@ -156,6 +165,45 @@ public class Iide.OpenCodeClient : GLib.Object {
         return root != null;
     }
 
+    // decision: once | always | reject (Enum Permission.Reply из OpenAPI)
+    public async bool reply_permission (string session_id, string request_id, string decision) {
+        var body = "{\"decision\":\"" + decision + "\"}";
+        var root = yield request_json ("POST", "/api/session/" + session_id +
+                                       "/permission/" + request_id + "/reply", body);
+        return root != null;
+    }
+
+    public async Gee.ArrayList<OpenCodePermissionInfo> list_permissions (string session_id) {
+        var result = new Gee.ArrayList<OpenCodePermissionInfo> ();
+        var root = yield request_json ("GET", "/api/session/" + session_id + "/permission", null);
+        foreach (var element in data_array (root)) {
+            if (element.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var o = element.get_object ();
+            var rid = string_member (o, "id");
+            if (rid == null || rid == "") {
+                continue;
+            }
+            var info = new OpenCodePermissionInfo ();
+            info.request_id = rid;
+            info.action = string_member (o, "action") ?? "";
+            var node = o.has_member ("resources") ? o.get_member ("resources") : null;
+            if (node != null && node.get_node_type () == Json.NodeType.ARRAY) {
+                var parts = new Gee.ArrayList<string> ();
+                foreach (var el in node.get_array ().get_elements ()) {
+                    if (el.get_value_type () == typeof (string)) {
+                        parts.add (el.get_string ());
+                    }
+                }
+                info.resources = string.joinv (", ", parts.to_array ());
+            }
+            info.message = string_member (o, "message") ?? "";
+            result.add (info);
+        }
+        return result;
+    }
+
     // GET /api/session — список сессий (сервер отдаёт глобальный список,
     // фильтрация по проекту — на уровне сервиса)
     public async Gee.ArrayList<OpenCodeSessionInfo> list_sessions () {
@@ -258,7 +306,20 @@ public class Iide.OpenCodeClient : GLib.Object {
                                     hp.state = state_node.get_value_type () == typeof (string)
                                         ? state_node.get_string () : "unknown";
                                 } else if (state_node != null && state_node.get_node_type () == Json.NodeType.OBJECT) {
-                                    hp.state = string_member (state_node.get_object (), "status") ?? "unknown";
+                                    var so = state_node.get_object ();
+                                    var status = string_member (so, "status") ?? "unknown";
+                                    // в сообщениях истории статус "completed" (OpenAPI ToolState)
+                                    hp.state = status == "completed" ? "success" : status;
+                                    var in_node = so.has_member ("input") ? so.get_member ("input") : null;
+                                    if (in_node != null) {
+                                        if (in_node.get_value_type () == typeof (string)) {
+                                            hp.input_text = in_node.get_string ();
+                                        } else if (in_node.get_node_type () == Json.NodeType.OBJECT) {
+                                            var gen_in = new Json.Generator ();
+                                            gen_in.root = in_node;
+                                            hp.input_text = gen_in.to_data (null);
+                                        }
+                                    }
                                 }
                                 var gen = new Json.Generator ();
                                 gen.root = p;

@@ -9,8 +9,11 @@ meson-info/
 .clangd
 compile_commands.json
 
-# Локальное состояние OpenCode-сессии проекта (пишет OpenCodeService)
-.iide/opencode.json
+# Локальное состояние сессий в .iide/ (track-only lsp.json):
+# workspace.json (ProjectManager), <category>.json (TextLineMarkService),
+# opencode.json (OpenCodeService)
+.iide/*
+!.iide/lsp.json
 
 # Генерируемые дампы репозитория (см. AGENTS.md: не грепать и не читать как исходники)
 repomix-output.*

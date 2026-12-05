@@ -36,6 +36,7 @@ public class Iide.ChatToolItem : Iide.ChatItemBase {
     public string call_id { get; set; default = ""; }
     public string title { get; set; default = ""; }
     public string state { get; set; default = "running"; } // running | success | error
+    public string input_text { get; set; default = ""; }   // аргументы (input.ended/called)
     public string details { get; set; default = ""; }      // сырой JSON для отладки
 
     public void update (string? state, string? details) {
@@ -45,6 +46,20 @@ public class Iide.ChatToolItem : Iide.ChatItemBase {
         if (details != null) {
             this.details = details;
         }
+        content_changed ();
+    }
+}
+
+// Запрос разрешения (permission.asked): кнопки once/always/reject
+public class Iide.ChatPermissionItem : Iide.ChatItemBase {
+    public string request_id { get; set; default = ""; }
+    public string action { get; set; default = ""; }
+    public string resources { get; set; default = ""; } // список — через запятую
+    public string message { get; set; default = ""; }
+    public string state { get; set; default = "pending"; } // pending | sent | failed
+
+    public void set_reply (string state) {
+        this.state = state;
         content_changed ();
     }
 }
@@ -81,6 +96,10 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     private const string LOG_DOMAIN = "OPENCODE-CHAT";
 
     public GLib.ListStore items { get; private set; }
+
+    // Ответы на permission-запросы из UI (кнопки в ChatView) — сервис-слой
+    // транслирует их в REST
+    public signal void permission_reply_requested (string request_id, string decision);
 
     private weak WindowSession session;
     private weak LoggerService logger;
@@ -133,6 +152,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 var tool = new ChatToolItem ();
                 tool.title = p.title != "" ? p.title : _("Инструмент");
                 tool.state = p.state != "" ? p.state : "unknown";
+                tool.input_text = p.input_text;
                 tool.details = p.details;
                 add_item (tool);
                 break;
@@ -213,11 +233,35 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         case "session.tool.progress":
             upsert_tool (data, raw_source, "running");
             break;
+        case "session.tool.input.ended": {
+            var item = upsert_tool (data, raw_source, "running");
+            if (item != null) {
+                var input_full = str_member (data, { "text" });
+                if (input_full != null && input_full != "") {
+                    item.input_text = input_full;
+                    item.content_changed ();
+                }
+            }
+            break;
+        }
+        case "session.tool.input.delta": {
+            var call_id = str_member (data, { "id" });
+            var item = call_id != null ? tool_items.get (call_id) : null;
+            var delta = str_member (data, { "delta" });
+            if (item != null && delta != null) {
+                item.input_text += delta;
+                item.content_changed ();
+            }
+            break;
+        }
         case "session.tool.success":
             upsert_tool (data, raw_source, "success");
             break;
         case "session.tool.failed":
             upsert_tool (data, raw_source, "error");
+            break;
+        case "permission.asked":
+            add_permission_from_event (data);
             break;
         case "session.usage.updated":
             update_usage (data);
@@ -248,6 +292,23 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         return null;
     }
 
+    private string str_list_member (Json.Object? obj, string key) {
+        if (obj == null || !obj.has_member (key)) {
+            return "";
+        }
+        var node = obj.get_member (key);
+        if (node == null || node.get_node_type () != Json.NodeType.ARRAY) {
+            return "";
+        }
+        var parts = new Gee.ArrayList<string> ();
+        foreach (var el in node.get_array ().get_elements ()) {
+            if (el.get_value_type () == typeof (string)) {
+                parts.add (el.get_string ());
+            }
+        }
+        return string.joinv (", ", parts.to_array ());
+    }
+
     private void finish_status (string label) {
         var status = current_status;
         current_status = null;
@@ -275,28 +336,64 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         }
     }
 
-    private void upsert_tool (Json.Object? data, string raw_source, string state) {
-        var call_id = str_member (data, { "callID", "callId", "toolCallID", "id" });
+    private ChatToolItem? upsert_tool (Json.Object? data, string raw_source, string state) {
+        var call_id = str_member (data, { "id", "callID", "callId", "toolCallID" });
         if (call_id == null) {
             // без идентификатора не с чем связывать обновление — создаём одиночный айтем
             if (state == "running") {
                 var orphan = new ChatToolItem ();
-                orphan.title = str_member (data, { "title", "tool", "name", "toolName" }) ?? _("Инструмент");
+                orphan.title = str_member (data, { "name", "title", "tool", "toolName" }) ?? _("Инструмент");
                 orphan.state = state;
                 orphan.details = raw_source;
                 add_item (orphan);
             }
-            return;
+            return null;
         }
         var item = tool_items.get (call_id);
         if (item == null) {
             item = new ChatToolItem ();
             item.call_id = call_id;
-            item.title = str_member (data, { "title", "tool", "name", "toolName" }) ?? _("Инструмент");
+            item.title = str_member (data, { "name", "title", "tool", "toolName" }) ?? _("Инструмент");
             tool_items.set (call_id, item);
             add_item (item);
         }
         item.update (state, raw_source);
+        return item;
+    }
+
+    // --- разрешения (permission.asked / reply) ---
+
+    private void add_permission_from_event (Json.Object? data) {
+        var rid = str_member (data, { "id" });
+        if (rid == null || rid == "") {
+            return;
+        }
+        var item = new ChatPermissionItem ();
+        item.request_id = rid;
+        item.action = str_member (data, { "action" }) ?? "";
+        item.resources = str_list_member (data, "resources");
+        item.message = str_member (data, { "message" }) ?? "";
+        add_item (item);
+    }
+
+    // Восстановление незакрытых permission-запросов из GET /api/session/{sid}/permission
+    public void add_permission (OpenCodePermissionInfo info) {
+        var item = new ChatPermissionItem ();
+        item.request_id = info.request_id;
+        item.action = info.action;
+        item.resources = info.resources;
+        item.message = info.message;
+        add_item (item);
+    }
+
+    public void mark_permission_replied (string request_id, string state) {
+        for (uint i = 0; i < items.n_items; i++) {
+            var item = items.get_item (i) as ChatPermissionItem;
+            if (item != null && item.request_id == request_id) {
+                item.set_reply (state);
+                return;
+            }
+        }
     }
 
     private void update_usage (Json.Object? data) {
