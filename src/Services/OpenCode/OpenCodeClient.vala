@@ -14,17 +14,83 @@ public class Iide.OpenCodeSessionInfo : GLib.Object {
     public string location_dir { get; set; default = ""; }
     public int64 time_updated { get; set; default = 0; }
     public double cost { get; set; default = 0.0; }
+    public string agent { get; set; default = ""; }        // режим сессии (build/plan/...)
+    public string model_id { get; set; default = ""; }
+    public string model_provider { get; set; default = ""; }
+    public int64 tok_input { get; set; default = 0; }
+    public int64 tok_output { get; set; default = 0; }
+    public int64 tok_reasoning { get; set; default = 0; }
+    public int64 tok_cache_read { get; set; default = 0; }
+    public int64 tok_cache_write { get; set; default = 0; }
+    // проставляется сервис-слоем: сессия относится к текущему проекту
+    public bool in_project { get; set; default = false; }
+}
+
+// Форма-опрос из form.created / GET /api/session/{sid}/form — так v2
+// отдаёт вопросы инструмента question: fields[] c key/title/description/type,
+// у string-поля есть options[{value,label,description}] и custom:true
+// (разрешён свой вариант). Формы подтверждены живым прогоном 05.12.2026.
+public class Iide.OpenCodeFormOption : GLib.Object {
+    public string value { get; set; default = ""; }
+    public string label { get; set; default = ""; }
+    public string description { get; set; default = ""; }
+}
+
+public class Iide.OpenCodeFormField : GLib.Object {
+    public string key { get; set; default = ""; }
+    public string title { get; set; default = ""; }
+    public string description { get; set; default = ""; }
+    public string field_type { get; set; default = "string"; }  // string|number|integer|boolean|multiselect
+    public string placeholder { get; set; default = ""; }
+    public bool required { get; set; default = true; }
+    public bool custom { get; set; default = false; }
+    public Gee.ArrayList<OpenCodeFormOption> options = new Gee.ArrayList<OpenCodeFormOption> ();
+}
+
+public class Iide.OpenCodeFormInfo : GLib.Object {
+    public string fid { get; set; default = ""; }
+    public string session_id { get; set; default = ""; }
+    public string title { get; set; default = ""; }
+    public string kind { get; set; default = ""; }        // metadata.kind — "question"
+    public Gee.ArrayList<OpenCodeFormField> fields = new Gee.ArrayList<OpenCodeFormField> ();
+}
+
+// Агент (режим) из GET /api/agent
+public class Iide.OpenCodeAgentInfo : GLib.Object {
+    public string id { get; set; default = ""; }
+    public string name { get; set; default = ""; }
+    public string description { get; set; default = ""; }
+    public string mode { get; set; default = ""; }   // primary | subagent
+    public bool hidden { get; set; default = false; }
+}
+
+// Команда из GET /api/command (серверные + кастомные)
+public class Iide.OpenCodeCommandInfo : GLib.Object {
+    public string name { get; set; default = ""; }
+    public string description { get; set; default = ""; }
 }
 
 // Одна часть истории из GET /api/session/{sid}/message, разложенная
 // по ролям: user | assistant (text/reasoning) | tool
 public class Iide.OpenCodeHistoryPart : GLib.Object {
     public string role { get; set; default = "assistant"; }
+    public string msg_id { get; set; default = ""; }   // id сообщения (для undo/revert)
+    // модель assistant-сообщения (для лимита контекста)
+    public string model_id { get; set; default = ""; }
+    public string model_provider { get; set; default = ""; }
+    // токены assistant-сообщения (input/output/reasoning/cache.read) —
+    // снимок шага, из msg.tokens (форма подтверждена дампом)
+    public int64 tok_input { get; set; default = 0; }
+    public int64 tok_output { get; set; default = 0; }
+    public int64 tok_reasoning { get; set; default = 0; }
+    public int64 tok_cache_read { get; set; default = 0; }
+    public int64 tok_cache_write { get; set; default = 0; }
     public string text { get; set; default = ""; }
     public bool is_reasoning { get; set; default = false; }
     public string title { get; set; default = ""; }   // для tool
     public string state { get; set; default = ""; }   // для tool
     public string input_text { get; set; default = ""; } // аргументы tool из истории
+    public string output_text { get; set; default = ""; } // для tool: результат (state.content[])
     public string details { get; set; default = ""; } // сырой JSON part у tool
     public int64 time_created { get; set; default = 0; }
     public int seq { get; set; default = 0; }         // исходный порядок при тайт-стивах
@@ -97,6 +163,15 @@ public class Iide.OpenCodeClient : GLib.Object {
                 sb.append_c ('\n');
             }
             if (sb.str == null || sb.len == 0) {
+                // 2xx без тела (204 No Content — PATCH /api/session/{sid},
+                // POST .../agent) — это успех, а не ошибка: отдаём пустой объект
+                if (msg.status_code >= 200 && msg.status_code < 300) {
+                    var empty_parser = new Json.Parser ();
+                    empty_parser.load_from_data ("{}", -1);
+                    return empty_parser.steal_root ();
+                }
+                logger.warning (LOG_DOMAIN, "%s %s: пустой ответ [%u]".printf (
+                    method, path, msg.status_code));
                 return null;
             }
             var parser = new Json.Parser ();
@@ -133,8 +208,18 @@ public class Iide.OpenCodeClient : GLib.Object {
         return root != null;
     }
 
-    public async string? create_session () {
-        var root = yield request_json ("POST", "/api/session", "{}");
+    // agent — режим (build/plan), сразу при создании сессии
+    public async string? create_session (string? agent = null) {
+        var builder = new Json.Builder ();
+        builder.begin_object ();
+        if (agent != null && agent != "") {
+            builder.set_member_name ("agent");
+            builder.add_string_value (agent);
+        }
+        builder.end_object ();
+        var generator = new Json.Generator ();
+        generator.root = builder.get_root ();
+        var root = yield request_json ("POST", "/api/session", generator.to_data (null));
         if (root == null) {
             return null;
         }
@@ -171,6 +256,307 @@ public class Iide.OpenCodeClient : GLib.Object {
         var root = yield request_json ("POST", "/api/session/" + session_id +
                                        "/permission/" + request_id + "/reply", body);
         return root != null;
+    }
+
+    // --- режимы (агенты): GET /api/agent, POST /api/session/{sid}/agent ---
+
+    public async Gee.ArrayList<OpenCodeAgentInfo> fetch_agents () {
+        var result = new Gee.ArrayList<OpenCodeAgentInfo> ();
+        var root = yield request_json ("GET", "/api/agent", null);
+        foreach (var element in data_array (root)) {
+            if (element.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var o = element.get_object ();
+            var info = new OpenCodeAgentInfo ();
+            info.id = string_member (o, "id") ?? "";
+            info.name = string_member (o, "name") ?? info.id;
+            info.description = string_member (o, "description") ?? "";
+            info.mode = string_member (o, "mode") ?? "";
+            var hn = o.has_member ("hidden") ? o.get_member ("hidden") : null;
+            info.hidden = hn != null && hn.get_value_type () == typeof (bool) && hn.get_boolean ();
+            if (info.id != "") {
+                result.add (info);
+            }
+        }
+        return result;
+    }
+
+    public async bool set_session_agent (string session_id, string agent) {
+        var body = "{\"agent\":\"" + agent + "\"}";
+        var root = yield request_json ("POST", "/api/session/" + session_id + "/agent", body);
+        return root != null;
+    }
+
+    // --- серверные команды: GET /api/command, POST /api/session/{sid}/command ---
+
+    public async Gee.ArrayList<OpenCodeCommandInfo> fetch_commands () {
+        var result = new Gee.ArrayList<OpenCodeCommandInfo> ();
+        var root = yield request_json ("GET", "/api/command", null);
+        foreach (var element in data_array (root)) {
+            if (element.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var o = element.get_object ();
+            var info = new OpenCodeCommandInfo ();
+            info.name = string_member (o, "name") ?? "";
+            info.description = string_member (o, "description") ?? "";
+            if (info.name != "") {
+                result.add (info);
+            }
+        }
+        return result;
+    }
+
+    // name + text (аргументы команды) — OpenAPI /api/session/{sid}/command;
+    // null при ошибке, "" при успехе
+    public async string? execute_command (string session_id, string name, string args) {
+        var builder = new Json.Builder ();
+        builder.begin_object ();
+        builder.set_member_name ("name");
+        builder.add_string_value (name);
+        builder.set_member_name ("text");
+        builder.add_string_value (args);
+        builder.end_object ();
+        var generator = new Json.Generator ();
+        generator.root = builder.get_root ();
+        var root = yield request_json ("POST", "/api/session/" + session_id + "/command",
+                                       generator.to_data (null));
+        if (root == null) {
+            return null;
+        }
+        // ошибка — тегированный объект {_tag: CommandExecutionError/CommandNotFound}
+        if (root.get_node_type () == Json.NodeType.OBJECT &&
+            root.get_object ().has_member ("_tag")) {
+            return null;
+        }
+        return "";
+    }
+
+    // --- формы-опросы (вопросы инструмента question) ---
+    // GET /api/session/{sid}/form — только незакрытые (после ответа форма
+    // из списка исчезает, это проверено прогоном)
+
+    public async Gee.ArrayList<OpenCodeFormInfo> list_forms (string session_id) {
+        var result = new Gee.ArrayList<OpenCodeFormInfo> ();
+        var root = yield request_json ("GET", "/api/session/" + session_id + "/form", null);
+        foreach (var element in data_array (root)) {
+            var info = parse_form (element);
+            if (info != null && info.fid != "") {
+                result.add (info);
+            }
+        }
+        return result;
+    }
+
+    // form.created: data = {form: {...}} — форма лежит внутри "form"
+    public static OpenCodeFormInfo? form_from_event (Json.Object? data) {
+        if (data == null) {
+            return null;
+        }
+        var node = data.has_member ("form") ? data.get_member ("form") : null;
+        return parse_form (node);
+    }
+
+    private static OpenCodeFormInfo? parse_form (Json.Node? node) {
+        if (node == null || node.get_node_type () != Json.NodeType.OBJECT) {
+            return null;
+        }
+        var o = node.get_object ();
+        var info = new OpenCodeFormInfo ();
+        info.fid = string_member (o, "id") ?? "";
+        info.session_id = string_member (o, "sessionID") ?? "";
+        info.title = string_member (o, "title") ?? "";
+        var meta = object_member (o, "metadata");
+        if (meta != null) {
+            info.kind = string_member (meta, "kind") ?? "";
+        }
+        var fields = o.has_member ("fields") ? o.get_member ("fields") : null;
+        if (fields != null && fields.get_node_type () == Json.NodeType.ARRAY) {
+            foreach (var f in fields.get_array ().get_elements ()) {
+                if (f.get_node_type () != Json.NodeType.OBJECT) {
+                    continue;
+                }
+                var fo = f.get_object ();
+                var fd = new OpenCodeFormField ();
+                fd.key = string_member (fo, "key") ?? "";
+                fd.title = string_member (fo, "title") ?? "";
+                fd.description = string_member (fo, "description") ?? "";
+                fd.field_type = string_member (fo, "type") ?? "string";
+                fd.placeholder = string_member (fo, "placeholder") ?? "";
+                var req = fo.has_member ("required") ? fo.get_member ("required") : null;
+                fd.required = req == null || (req.get_value_type () == typeof (bool) &&
+                                              req.get_boolean ());
+                var cust = fo.has_member ("custom") ? fo.get_member ("custom") : null;
+                fd.custom = cust != null && cust.get_value_type () == typeof (bool) &&
+                            cust.get_boolean ();
+                var opts = fo.has_member ("options") ? fo.get_member ("options") : null;
+                if (opts != null && opts.get_node_type () == Json.NodeType.ARRAY) {
+                    foreach (var op in opts.get_array ().get_elements ()) {
+                        if (op.get_node_type () != Json.NodeType.OBJECT) {
+                            continue;
+                        }
+                        var oo = op.get_object ();
+                        var opt = new OpenCodeFormOption ();
+                        opt.value = string_member (oo, "value") ?? "";
+                        opt.label = string_member (oo, "label") ?? opt.value;
+                        opt.description = string_member (oo, "description") ?? "";
+                        if (opt.value != "") {
+                            fd.options.add (opt);
+                        }
+                    }
+                }
+                if (fd.key != "") {
+                    info.fields.add (fd);
+                }
+            }
+        }
+        return info;
+    }
+
+    // POST /api/session/{sid}/form/{fid}/reply телом {"answer":{key:value}} —
+    // ответ 204 No Content; value: строка/число/bool/массив строк (multiselect)
+    public async bool reply_form (string session_id, string form_id, string answer_json) {
+        var root = yield request_json ("POST", "/api/session/" + session_id + "/form/" +
+                                       form_id + "/reply", "{\"answer\":" + answer_json + "}");
+        return root != null;
+    }
+
+    // DELETE /api/session/{sid}/form/{fid} — отмена (мяч возвращается модели
+    // с текстом message в query)
+    public async bool cancel_form (string session_id, string form_id, string message) {
+        var path = "/api/session/" + session_id + "/form/" + form_id;
+        if (message != "") {
+            path += "?message=" + GLib.Uri.escape_string (message, "+", false);
+        }
+        var root = yield request_json ("DELETE", path, null);
+        return root != null;
+    }
+
+    // --- переименование сессии (TUI /rename — клиентская, REST PATCH) ---
+
+    public async bool set_session_title (string session_id, string title) {
+        var builder = new Json.Builder ();
+        builder.begin_object ();
+        builder.set_member_name ("title");
+        builder.add_string_value (title);
+        builder.end_object ();
+        var generator = new Json.Generator ();
+        generator.root = builder.get_root ();
+        var root = yield request_json ("PATCH", "/api/session/" + session_id, generator.to_data (null));
+        return root != null;
+    }
+
+    // --- контекст: POST compact, undo через revert stage+commit ---
+
+    public async bool compact_session (string session_id) {
+        var root = yield request_json ("POST", "/api/session/" + session_id + "/compact", "{}");
+        return root != null;
+    }
+
+    public async bool revert_stage (string session_id, string message_id) {
+        var body = "{\"messageID\":\"" + message_id + "\"}";
+        var root = yield request_json ("POST", "/api/session/" + session_id + "/revert/stage", body);
+        return root != null;
+    }
+
+    public async bool revert_commit (string session_id) {
+        var root = yield request_json ("POST", "/api/session/" + session_id + "/revert/commit", "{}");
+        return root != null;
+    }
+
+    // Лимит контекста модели из GET /api/config (data — список файлов конфигов
+    // с резолвингом; provider[pid].models[mid].limit.context)
+    public async int64 get_model_context_limit (string provider_id, string model_id) {
+        if (provider_id == "" || model_id == "") {
+            return 0;
+        }
+        var root = yield request_json ("GET", "/api/config", null);
+        if (root == null) {
+            return 0;
+        }
+        // GET /api/config отдаёт голый массив Config.Entry; само содержимое
+        // конфига лежит в члене "info" (проверено curl), провайдеры — "providers"
+        foreach (var entry in data_array (root)) {
+            if (entry.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var config = entry.get_object ().get_member ("info");
+            if (config == null || config.get_node_type () != Json.NodeType.OBJECT) {
+                config = entry.get_object ().get_member ("config");
+            }
+            if (config == null || config.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var provider_root = config.get_object ().get_member ("providers");
+            if (provider_root == null || provider_root.get_node_type () != Json.NodeType.OBJECT) {
+                provider_root = config.get_object ().get_member ("provider");
+            }
+            if (provider_root == null || provider_root.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var provider_node = provider_root.get_object ().get_member (provider_id);
+            if (provider_node == null || provider_node.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            int64 found = walk_model_limit (provider_node.get_object (), model_id);
+            if (found > 0) {
+                return found;
+            }
+        }
+        return 0;
+    }
+
+    // Модель по умолчанию из резолвнутого конфига (строка "provider/model-id") —
+    // fallback, когда сессия ещё ничего не выполнила и model не проставлен
+    public async string[]? default_model () {
+        var root = yield request_json ("GET", "/api/config", null);
+        foreach (var entry in data_array (root)) {
+            if (entry.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var config = entry.get_object ().get_member ("info");
+            if (config == null || config.get_node_type () != Json.NodeType.OBJECT) {
+                config = entry.get_object ().get_member ("config");
+            }
+            if (config == null || config.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            // в v2-конфиге model — объект {providerID, model} (не строка "pid/mid")
+            var mo = config.get_object ().get_member ("model");
+            if (mo == null || mo.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var pid = string_member (mo.get_object (), "providerID") ?? "";
+            var mid = string_member (mo.get_object (), "model") ?? "";
+            if (pid == "" || mid == "") {
+                continue;
+            }
+            return { pid, mid };
+        }
+        return null;
+    }
+
+    private int64 walk_model_limit (Json.Object provider_obj, string model_id) {
+        var models = provider_obj.has_member ("models")
+            ? provider_obj.get_member ("models") : provider_obj.get_member ("model");
+        if (models == null || models.get_node_type () != Json.NodeType.OBJECT) {
+            return 0;
+        }
+        var model_node = models.get_object ().get_member (model_id);
+        if (model_node == null || model_node.get_node_type () != Json.NodeType.OBJECT) {
+            return 0;
+        }
+        var limit = model_node.get_object ().has_member ("limit")
+            ? model_node.get_object ().get_member ("limit") : null;
+        if (limit == null || limit.get_node_type () != Json.NodeType.OBJECT) {
+            return 0;
+        }
+        var ctx = limit.get_object ().get_member ("context");
+        if (ctx != null && ctx.get_value_type () == typeof (int64)) {
+            return ctx.get_value ().get_int64 ();
+        }
+        return 0;
     }
 
     public async Gee.ArrayList<OpenCodePermissionInfo> list_permissions (string session_id) {
@@ -221,6 +607,23 @@ public class Iide.OpenCodeClient : GLib.Object {
             }
             info.title = string_member (o, "title") ?? "";
             info.project_id = string_member (o, "projectID") ?? "";
+            info.agent = string_member (o, "agent") ?? "";
+            var model = object_member (o, "model");
+            if (model != null) {
+                info.model_id = string_member (model, "id") ?? "";
+                info.model_provider = string_member (model, "providerID") ?? "";
+            }
+            var tokens = object_member (o, "tokens");
+            if (tokens != null) {
+                info.tok_input = int64_member (tokens, "input");
+                info.tok_output = int64_member (tokens, "output");
+                info.tok_reasoning = int64_member (tokens, "reasoning");
+                var cache = object_member (tokens, "cache");
+                if (cache != null) {
+                    info.tok_cache_read = int64_member (cache, "read");
+                    info.tok_cache_write = int64_member (cache, "write");
+                }
+            }
             var loc = object_member (o, "location");
             if (loc != null) {
                 info.location_dir = string_member (loc, "directory") ?? "";
@@ -254,6 +657,24 @@ public class Iide.OpenCodeClient : GLib.Object {
             }
             var m = element.get_object ();
             var msg_type = string_member (m, "type") ?? "";
+            var msg_id = string_member (m, "id") ?? "";
+            // модель сообщения: assistant несёт model{providerID,id} (проверено в дампах)
+            var msg_model_obj = object_member (m, "model");
+            var msg_model = msg_model_obj != null ? (string_member (msg_model_obj, "id") ?? "") : "";
+            var msg_provider = msg_model_obj != null ? (string_member (msg_model_obj, "providerID") ?? "") : "";
+            // токены шага: msg.tokens{input,output,reasoning,cache{read,write}}
+            int64 m_tok_in = 0, m_tok_out = 0, m_tok_rea = 0, m_tok_cr = 0, m_tok_cw = 0;
+            var msg_tokens_obj = object_member (m, "tokens");
+            if (msg_tokens_obj != null) {
+                m_tok_in = int64_member (msg_tokens_obj, "input");
+                m_tok_out = int64_member (msg_tokens_obj, "output");
+                m_tok_rea = int64_member (msg_tokens_obj, "reasoning");
+                var cache_obj = object_member (msg_tokens_obj, "cache");
+                if (cache_obj != null) {
+                    m_tok_cr = int64_member (cache_obj, "read");
+                    m_tok_cw = int64_member (cache_obj, "write");
+                }
+            }
             int64 msg_time = 0;
             var time = object_member (m, "time");
             if (time != null) {
@@ -264,6 +685,7 @@ public class Iide.OpenCodeClient : GLib.Object {
                 var part = new OpenCodeHistoryPart ();
                 part.role = "user";
                 part.text = string_member (m, "text") ?? "";
+                part.msg_id = msg_id;
                 part.time_created = msg_time;
                 part.seq = seq++;
                 parts.add (part);
@@ -279,6 +701,14 @@ public class Iide.OpenCodeClient : GLib.Object {
                         var po = p.get_object ();
                         var kind = string_member (po, "type") ?? "";
                         var hp = new OpenCodeHistoryPart ();
+                        hp.msg_id = msg_id;
+                        hp.model_provider = msg_provider;
+                        hp.model_id = msg_model;
+                        hp.tok_input = m_tok_in;
+                        hp.tok_output = m_tok_out;
+                        hp.tok_reasoning = m_tok_rea;
+                        hp.tok_cache_read = m_tok_cr;
+                        hp.tok_cache_write = m_tok_cw;
                         hp.time_created = msg_time;
                         hp.seq = seq++;
                         switch (kind) {
@@ -295,12 +725,11 @@ public class Iide.OpenCodeClient : GLib.Object {
                             break;
                         default:
                             if (kind.contains ("tool")) {
-                                // формы tool-part в v2.4.5 не наблюдались — берём
-                                // что есть, сырой part уходит в details для отладки
+                                // Формы tool-part подтверждены живым прогоном и OpenAPI
+                                // (Session.Message.Assistant.Tool): {type,id,name,executed,
+                                // time,state{status,input,content[],metadata}}
                                 hp.role = "tool";
-                                hp.title = string_member (po, "tool") ??
-                                           string_member (po, "name") ??
-                                           string_member (po, "callID") ?? kind;
+                                hp.title = string_member (po, "name") ?? kind;
                                 var state_node = po.has_member ("state") ? po.get_member ("state") : null;
                                 if (state_node != null && state_node.get_node_type () == Json.NodeType.VALUE) {
                                     hp.state = state_node.get_value_type () == typeof (string)
@@ -313,11 +742,19 @@ public class Iide.OpenCodeClient : GLib.Object {
                                     var in_node = so.has_member ("input") ? so.get_member ("input") : null;
                                     if (in_node != null) {
                                         if (in_node.get_value_type () == typeof (string)) {
-                                            hp.input_text = in_node.get_string ();
+                                            hp.input_text = format_input_string (in_node.get_string ());
                                         } else if (in_node.get_node_type () == Json.NodeType.OBJECT) {
-                                            var gen_in = new Json.Generator ();
-                                            gen_in.root = in_node;
-                                            hp.input_text = gen_in.to_data (null);
+                                            hp.input_text = format_input_members (in_node.get_object ());
+                                        }
+                                    }
+                                    // вывод — текстовые части state.content[] (JSON уже
+                                    // декодирован: переносы настоящие, а не экранированные)
+                                    hp.output_text = join_text_content (so, "content");
+                                    var err_node = so.has_member ("error") ? so.get_member ("error") : null;
+                                    if (err_node != null && err_node.get_node_type () == Json.NodeType.OBJECT) {
+                                        var em = string_member (err_node.get_object (), "message");
+                                        if (em != null && hp.output_text == "") {
+                                            hp.output_text = em;
                                         }
                                     }
                                 }
@@ -351,7 +788,17 @@ public class Iide.OpenCodeClient : GLib.Object {
 
     private Gee.ArrayList<Json.Node> data_array (Json.Node? root) {
         var result = new Gee.ArrayList<Json.Node> ();
-        if (root == null || root.get_node_type () != Json.NodeType.OBJECT) {
+        if (root == null) {
+            return result;
+        }
+        // некоторые ручки v2 (/api/agent, /api/command) отдают голый JSON-массив
+        if (root.get_node_type () == Json.NodeType.ARRAY) {
+            foreach (var node in root.get_array ().get_elements ()) {
+                result.add (node);
+            }
+            return result;
+        }
+        if (root.get_node_type () != Json.NodeType.OBJECT) {
             return result;
         }
         var data = root.get_object ().get_member ("data");
@@ -364,7 +811,7 @@ public class Iide.OpenCodeClient : GLib.Object {
         return result;
     }
 
-    private string? string_member (Json.Object obj, string key) {
+    private static string? string_member (Json.Object obj, string key) {
         if (!obj.has_member (key)) {
             return null;
         }
@@ -375,7 +822,7 @@ public class Iide.OpenCodeClient : GLib.Object {
         return node.get_string ();
     }
 
-    private Json.Object? object_member (Json.Object obj, string key) {
+    private static Json.Object? object_member (Json.Object obj, string key) {
         if (!obj.has_member (key)) {
             return null;
         }
@@ -403,36 +850,103 @@ public class Iide.OpenCodeClient : GLib.Object {
         return 0;
     }
 
-    public async Gee.ArrayList<string> list_agents () {
-        var result = new Gee.ArrayList<string> ();
-        var root = yield request_json ("GET", "/api/agent", null);
-        collect_ids (root, result);
-        return result;
-    }
-
-    public async Gee.ArrayList<string> list_models () {
-        var result = new Gee.ArrayList<string> ();
-        var root = yield request_json ("GET", "/api/model", null);
-        collect_ids (root, result);
-        return result;
-    }
-
-    private void collect_ids (Json.Node? root, Gee.ArrayList<string> target) {
+    // Название сессии (сервер сам генерирует его после первого обмена;
+    // GET /api/session/{sessionID} -> data.title)
+    public async string get_session_title (string session_id) {
+        var root = yield request_json ("GET", "/api/session/" + session_id, null);
         if (root == null || root.get_node_type () != Json.NodeType.OBJECT) {
-            return;
+            return "";
         }
         var data = root.get_object ().get_member ("data");
-        if (data == null || data.get_node_type () != Json.NodeType.ARRAY) {
-            return;
+        if (data == null || data.get_node_type () != Json.NodeType.OBJECT) {
+            return "";
         }
-        foreach (var element in data.get_array ().get_elements ()) {
-            if (element.get_node_type () != Json.NodeType.OBJECT) {
+        return string_member (data.get_object (), "title") ?? "";
+    }
+
+    // -------------------------------------------------------------------
+    // Форматирование tool-аргументов/результатов (общее для live-событий
+    // и истории). Статические — вызываются и из ChatModel.
+    // -------------------------------------------------------------------
+
+    // объект аргументов -> читаемый текст: строки как есть (с настоящими
+    // переносами), остальное через JSON-генератор; один член — просто значение
+    public static string format_input_members (Json.Object obj) {
+        var names = obj.get_members ();
+        if (names == null || names.length () == 0) {
+            return "";
+        }
+        if (names.length () == 1) {
+            var node = obj.get_member (names.nth_data (0));
+            return node != null ? node_to_display (node) : "";
+        }
+        var parts = new Gee.ArrayList<string> ();
+        foreach (var name in names) {
+            var node = obj.get_member (name);
+            if (node == null) {
                 continue;
             }
-            var obj = element.get_object ();
-            if (obj.has_member ("id") && obj.get_member ("id").get_value_type () == typeof (string)) {
-                target.add (obj.get_string_member ("id"));
+            parts.add ("%s: %s".printf (name, node_to_display (node)));
+        }
+        return string.joinv ("\n", parts.to_array ());
+    }
+
+    // «JSON-строка аргументов» (text из input.ended) -> читаемый вид: если
+    // парсится объектом — форматируем членов, иначе оставляем как есть
+    public static string format_input_string (string raw) {
+        var parser = new Json.Parser ();
+        try {
+            parser.load_from_data (raw, -1);
+        } catch (Error e) {
+            return raw;
+        }
+        var root = parser.get_root ();
+        if (root == null) {
+            return raw;
+        }
+        if (root.get_node_type () == Json.NodeType.OBJECT) {
+            return format_input_members (root.get_object ());
+        }
+        if (root.get_value_type () == typeof (string)) {
+            return root.get_string ();
+        }
+        return raw;
+    }
+
+    // склейка текстовых элементов массива content[] по ключу data[key];
+    // JSON-декодирование даёт настоящие переносы вместо экранированных \n
+    public static string join_text_content (Json.Object? data, string key) {
+        if (data == null || !data.has_member (key)) {
+            return "";
+        }
+        var node = data.get_member (key);
+        if (node == null || node.get_node_type () != Json.NodeType.ARRAY) {
+            return "";
+        }
+        var parts = new Gee.ArrayList<string> ();
+        foreach (var el in node.get_array ().get_elements ()) {
+            if (el.get_node_type () == Json.NodeType.OBJECT) {
+                var o = el.get_object ();
+                unowned Json.Node? t = o.has_member ("type") ? o.get_member ("type") : null;
+                unowned Json.Node? x = o.has_member ("text") ? o.get_member ("text") : null;
+                string type_str = (t != null && t.get_value_type () == typeof (string)) ? t.get_string () : "";
+                string text_str = (x != null && x.get_value_type () == typeof (string)) ? x.get_string () : "";
+                if (text_str != "") {
+                    parts.add (type_str == "text" ? text_str : ("[" + type_str + "] " + text_str));
+                }
+            } else if (el.get_value_type () == typeof (string)) {
+                parts.add (el.get_string ());
             }
         }
+        return string.joinv ("\n", parts.to_array ());
+    }
+
+    private static string node_to_display (Json.Node node) {
+        if (node.get_value_type () == typeof (string)) {
+            return node.get_string ();
+        }
+        var gen = new Json.Generator ();
+        gen.root = node;
+        return gen.to_data (null) ?? "";
     }
 }

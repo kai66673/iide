@@ -147,6 +147,22 @@
   ответ — `POST /api/session/{sid}/permission/{requestID}/reply {"decision":once|always|reject, message?}`;
   незакрытые — `GET /api/session/{sid}/permission`. В live-прогоне build-агент
   разрешение не спросил (external read разрешён политикой) — REST-формы из OpenAPI.
+- **Permission вживую (05.12.2026, панель + curl, `permission.asked` подтверждён):**
+  - конфиг `"permission": {"bash": {"*": "ask"}}` принимается — это PermissionV1-форма,
+    сервер нормализует в v2-правила `{action:"shell",resource:"*",effect:"ask"}`
+    (алиасы инструментов: `bash→shell`, `task→subagent`, `apply_patch→patch`);
+  - правила резолвятся **на старте исполнения**, не при создании сессии; но
+    исполняющийся `serve` конфиг не перечитывает (горячей перезагрузки нет) —
+    после правки конфига нужен новый сервер/новое исполнение на нём;
+  - незакрытый permission живёт **только в памяти сервера**: после рестарта `serve`
+    pending пропадает, tool в истории становится `status:"error"`, карточка неоткуда восстановить;
+  - живая форма: `{id,sessionID,action,resources[],save[],source{type,messageID,id}}` —
+    у shell-ask поля `message`/`metadata` нет (парсер панели переносит корректно);
+  - решения: `once` — tool выполняется, карточка гаснет; `always` — сохраняет
+    паттерн из `save` (`echo *`), последующие совпадения идут без спроса;
+    `reject` — tool `error{type:"aborted","The user declined this tool call"}` и
+    **весь обмен прерывается** (`finish:"error"`, финальный текст не генерируется) —
+    в отличие от отказа формы `question`, где исполнение продолжается.
 - Prompt body не только `text`: идемпотентный `id` (ретраи безопасны), `files`
   (`PromptInput.FileAttachment` — готовая почва для M3 «приложить файл»),
   `agents`, `skills`, `metadata`, `delivery`, `resume`.
@@ -172,4 +188,17 @@
 - [x] Сессии: popover истории (фильтр location.directory/projectID), replay через `GET /api/session/{sid}/message` (сортировка по time.created)
 - [x] Tool-calls: точные контракты из OpenAPI + live-прогон; input-стримминг (input_text), состояния, детали в expander
 - [x] Permissions: `permission.asked` → айтем с кнопками once/always/reject, `reply` REST, восстановление незакрытых через `GET .../permission`
+- [x] Permissions: живой прогон once/always/reject (05.12) + фикс входа в ожидающую сессию: `switch_session` раньше отказывал по `running_session_id`, из-за чего сессию, висящую на permission/форме, было невозможно открыть (deadlock); теперь при незакрытых `GET .../permission`/`.../form` вход разрешён, состояние BUSY ставится/снимается по просматриваемой сессии, `restore_pending_permissions` шлёт `notify_attention` и защищён guard'ом по `current_session_id`
+- [x] Markdown-рендер ответов без внешних зависимостей (`OpenCodeMarkdown.vala`: блоки H1–H4/код/правило + инлайн bold/italic/code/strike → Pango markup с защитой code-спанов плейсхолдерами)
+- [x] ChatView: паттерн GNOME Console (bind один раз на слот + `content_changed` per-item) — пустые строки при стриминге больше нет, виртуализация подтверждена ригом (~205 связанных виджетов при n=5000)
+- [x] Вывод инструментов: декодированный JSON аргументов/вывода (`state.input`, `state.content[]`) с настоящими переводами строк, без внутреннего скролла
+- [x] Название сессии: `session.renamed` + `GET /api/session/{sid}` → label в шапке, «✓» в попапе истории
+- [x] Попап истории: шире (360px), группы «сессии проекта» / «Другие проекты [каталог]», время в мс, tooltip со стоимостью
+- [x] Статистика контекстного окна: снимок последнего шага модели (input+cache.read+reasoning из `tokens` последнего assistant-сообщения; `Session.Info.tokens` кумулятивен — не годится), лимит из резолвнутого конфига (`/api/config` → `info.providers[pid].models[mid].limit.context`, fallback — `info.model{providerID,model}`), мини-прогресс + «использовано/лимит (%, доступно)» + всего за сессию и стоимость
+- [x] Режимы (Build/Plan): `GET /api/agent` (primary && !hidden), `POST /api/session/{sid}/agent`, `agent` при создании сессии, синхронизация из `session.agent.selected`
+- [x] Slash-команды: встроенные `/rename` (PATCH title), `/undo` (revert stage+commit), `/compact`, `/session` (список в чат), `/new`, `/help` + серверные (`GET /api/command`, `POST .../command`) c автодополнением в поле ввода
+- [x] `request_json`: 2xx без тела (204 No Content у `PATCH /api/session/{sid}`, `POST .../agent`) больше не считается ошибкой
+- [x] Вопросы модели (инструмент `question` = v2 «form»): `form.created`/`form.replied`/`form.cancelled`, карточка с вариантами ответа + свой вариант + «Ответить»/«Отклонить» (POST `/form/{fid}/reply` → 204, DELETE `/form/{fid}?message=`), восстановление незакрытых через `GET /api/session/{sid}/form`, подсказка в статусе «ждёт твой ответ» — иначе сессия висит занятой навечно
+- [x] CSS панели переведён на валидный для GTK4 синтаксис (`alpha(@x, 0.3)` **без пробела** перед скобкой), убраны двойные `set_parent` у popover'ов MenuButton (2 Gtk-CRITICAL `gtk_widget_set_parent`)
+- [x] Статус сессии: `session.execution.started/succeeded/failed/interrupted` привязаны к сессии из события (`running_session_id`); BUSY больше не блокирует переключение сессий (отказ только для той сессии, где прямо сейчас идёт обмен), прерывание идёт в выполняемую сессию; переходы пишутся в лог (`Состояние: A → B`) — иначе вслепую не диагностируется
 - [ ] (опция) fallback-TUI вкладка

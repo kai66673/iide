@@ -1,99 +1,166 @@
 /*
- * Виртуальный список айтемов чата на GtkListView (виртуализация из коробки).
- * Factory пересобирает содержимое айтема под его тип; стриминг текста
- * приходит из модели как items_changed по позиции одного айтема.
- * Наследоваться от Gtk.ScrolledWindow в GTK4 нельзя (структура непрозрачна),
- * поэтому скролл — композиция внутри Gtk.Box.
+ * Список айтемов чата на GtkListView с виртуализацией и «Console-паттерном»
+ * обновления (как в GNOME Console): bind привязывает строку к айтему один раз
+ * и навешивает на айтем обработчик content_changed, который пересобирает
+ * содержимое СЛОТА на месте; unbind обработчик снимает. Наивный путь через
+ * items_changed(pos,1,1) здесь не работает: в нашей сборке GTK он не
+ * перевыпускает bind (проверено стендом) — стримящиеся ответы оставались
+ * пустыми. Стенд же подтвердил, что мутация bound-виджетов видна мгновенно,
+ * а число привязанных строк ограничено окном просмотра (~200) при любом
+ * размере истории.
+ * Наследоваться от Gtk.ScrolledWindow в GTK4 нельзя, скролл — композиция
+ * внутри Gtk.Box.
  */
+
+// привязка слота к айтему на время bind
+private class Iide.ChatSlotCtx : GLib.Object {
+    public unowned Gtk.Box slot;
+    public weak ChatItemBase item;
+    public ulong handler_id;
+}
 
 public class Iide.OpenCodeChatView : Gtk.Box {
     private weak OpenCodeChatModel model;
     private Gtk.ScrolledWindow scroller;
+    private Gee.HashMap<unowned Gtk.ListItem, ChatSlotCtx> slots;
+    private bool follow_bottom = true;
 
     public OpenCodeChatView (OpenCodeChatModel model) {
         this.model = model;
+        this.slots = new Gee.HashMap<unowned Gtk.ListItem, ChatSlotCtx> ();
         this.set_orientation (Gtk.Orientation.VERTICAL);
         this.set_spacing (0);
 
         this.scroller = new Gtk.ScrolledWindow ();
         this.scroller.hscrollbar_policy = Gtk.PolicyType.NEVER;
         this.scroller.vexpand = true;
+        this.scroller.can_focus = true;
         this.append (scroller);
 
         var selection = new Gtk.NoSelection (model.items);
+        scroller.set_child (new Gtk.ListView (selection, make_factory ()));
+
+        // добавление/удаление строк обрабатывает сам ListView; нам нужен только автоскролл
+        model.items.items_changed.connect ((position, removed, added) => {
+            scroll_to_bottom_if_near ();
+        });
+        model.stream_refreshed.connect (scroll_to_bottom_if_near);
+
+        // пользователь ушёл от нижнего края — перестаём мешать чтению
+        scroller.vadjustment.value_changed.connect (() => {
+            var adj = scroller.vadjustment;
+            follow_bottom = adj.upper - adj.value - adj.page_size < 60;
+        });
+
+        if (model.items.n_items > 0) {
+            scroll_to_bottom_if_near ();
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Фабрика строк
+    // -------------------------------------------------------------------
+
+    private Gtk.SignalListItemFactory make_factory () {
         var factory = new Gtk.SignalListItemFactory ();
         factory.setup.connect ((o) => {
             var list_item = o as Gtk.ListItem;
             if (list_item != null) {
-                list_item.set_child (new Gtk.Box (Gtk.Orientation.VERTICAL, 2));
+                list_item.set_child (new Gtk.Box (Gtk.Orientation.VERTICAL, 4));
             }
         });
         factory.bind.connect ((o) => {
             var list_item = o as Gtk.ListItem;
-            if (list_item != null) {
-                fill_item (list_item);
+            var slot = list_item != null ? list_item.get_child () as Gtk.Box : null;
+            var it = list_item != null ? list_item.get_item () as ChatItemBase : null;
+            if (slot == null || it == null) {
+                return;
             }
-        });
+            unowned Gtk.Box uslot = slot;
+            unowned ChatItemBase uitem = it;
+            slot.append (build_row (it));
 
-        var list = new Gtk.ListView (selection, factory);
-        this.scroller.set_child (list);
-
-        model.items.items_changed.connect ((position, removed, added) => {
-            scroll_to_bottom_if_near ();
+            var ctx = new ChatSlotCtx ();
+            ctx.slot = uslot;
+            ctx.item = uitem;
+            // содержимое айтема поменялось (стриминг) — пересобираем слот
+            ctx.handler_id = it.content_changed.connect (() => {
+                clear_slot (ctx.slot);
+                ctx.slot.append (build_row (ctx.item));
+            });
+            slots[list_item] = ctx;
         });
+        factory.unbind.connect ((o) => {
+            var list_item = o as Gtk.ListItem;
+            if (list_item == null) {
+                return;
+            }
+            var ctx = slots[list_item];
+            if (ctx == null) {
+                return;
+            }
+            // сначала снимаем обработчик — слот может пересобираться только пока привязан
+            ctx.item.disconnect (ctx.handler_id);
+            clear_slot (ctx.slot);
+            slots.unset (list_item);
+        });
+        return factory;
     }
 
-    // -------------------------------------------------------------------
-    // Заполнение одного айтема
-    // -------------------------------------------------------------------
-
-    private void fill_item (Gtk.ListItem list_item) {
-        var box = list_item.get_child () as Gtk.Box;
-        if (box == null) {
-            return;
+    private static void clear_slot (Gtk.Box slot) {
+        var c = slot.get_first_child ();
+        while (c != null) {
+            var next = c.get_next_sibling ();
+            slot.remove (c);
+            c = next;
         }
-        // полностью пересобираем содержимое контейнера под текущий тип айтема
-        var child = box.get_first_child ();
-        while (child != null) {
-            var next = child.get_next_sibling ();
-            box.remove (child);
-            child = next;
-        }
+    }
 
-        var it = list_item.get_item ();
+    private Gtk.Widget build_row (GLib.Object it) {
         var user_item = it as ChatUserItem;
         var text_item = it as ChatTextItem;
         var tool_item = it as ChatToolItem;
+        var perm_item = it as ChatPermissionItem;
+        var form_item = it as ChatFormItem;
         var status_item = it as ChatStatusItem;
         var usage_item = it as ChatUsageItem;
-        var perm_item = it as ChatPermissionItem;
 
         if (user_item != null) {
-            box.append (make_bubble (user_item.text, "chat-user-bubble", Gtk.Align.END));
+            return make_bubble (user_item.text, "chat-user-bubble", Gtk.Align.END);
         } else if (text_item != null) {
+            // пустой айтем до первого дельта — с многоточием, чтобы строка
+            // была видна сразу при session.text/reasoning.started
+            var text = text_item.text == "" ? "…" : text_item.text;
             if (text_item.is_reasoning) {
-                box.append (make_bubble (text_item.text, "chat-reasoning-bubble", Gtk.Align.START));
-            } else {
-                box.append (make_bubble (text_item.text, "chat-assistant-bubble", Gtk.Align.START));
+                return make_bubble (text, "chat-reasoning-bubble", Gtk.Align.START);
             }
+            return make_md_bubble (text);
         } else if (tool_item != null) {
-            box.append (make_tool_row (tool_item));
+            return make_tool_row (tool_item);
         } else if (perm_item != null) {
-            box.append (make_permission_row (perm_item));
-        } else if (status_item != null) {
-            var label = new Gtk.Label (status_item.label);
-            label.add_css_class ("chat-meta");
-            label.add_css_class ("dim-label");
-            label.xalign = 0;
-            box.append (label);
+            return make_permission_row (perm_item);
+        } else if (form_item != null) {
+            return make_form_row (form_item);
         } else if (usage_item != null) {
-            var label = new Gtk.Label (usage_item.formatted ());
-            label.add_css_class ("chat-meta");
-            label.add_css_class ("dim-label");
-            label.xalign = 0;
-            box.append (label);
+            return make_meta_row (usage_item.formatted ());
+        } else if (status_item != null) {
+            return make_meta_row (status_item.label);
         }
+        // неизвестный тип айтема — не роняем интерфейс
+        return new Gtk.Box (Gtk.Orientation.VERTICAL, 0);
     }
+
+    private Gtk.Widget make_meta_row (string text) {
+        var label = new Gtk.Label (text);
+        label.add_css_class ("chat-meta");
+        label.add_css_class ("dim-label");
+        label.xalign = 0;
+        return label;
+    }
+
+    // -------------------------------------------------------------------
+    // Кусочки разметки
+    // -------------------------------------------------------------------
 
     private Gtk.Widget make_bubble (string text, string css_class, Gtk.Align align) {
         var label = new Gtk.Label (text);
@@ -108,6 +175,54 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         var wrapper = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 0);
         wrapper.halign = align;
         wrapper.append (label);
+        return wrapper;
+    }
+
+    // Markdown-пузырь ответа ассистента: блоки (абзац/код/заголовок/линия)
+    // отдельными лейблами, инлайн-стили через Pango markup
+    private Gtk.Widget make_md_bubble (string text) {
+        var wrapper = new Gtk.Box (Gtk.Orientation.VERTICAL, 4);
+        wrapper.add_css_class ("chat-bubble");
+        wrapper.add_css_class ("chat-assistant-bubble");
+        wrapper.halign = Gtk.Align.START;
+
+        var blocks = Markdown.parse (text);
+        if (blocks.is_empty) {
+            var lbl = new Gtk.Label ("…");
+            lbl.xalign = 0;
+            wrapper.append (lbl);
+            return wrapper;
+        }
+        foreach (var b in blocks) {
+            if (b.is_rule) {
+                var sep = new Gtk.Label ("————————————");
+                sep.add_css_class ("dim-label");
+                sep.xalign = 0;
+                wrapper.append (sep);
+                continue;
+            }
+            if (b.is_code) {
+                var lbl = new Gtk.Label (b.text);
+                lbl.wrap = true;
+                lbl.wrap_mode = Pango.WrapMode.CHAR;
+                lbl.selectable = true;
+                lbl.xalign = 0;
+                lbl.yalign = 0;
+                lbl.max_width_chars = 100;
+                lbl.add_css_class ("chat-md-code");
+                wrapper.append (lbl);
+                continue;
+            }
+            var lbl = new Gtk.Label ("");
+            var inline = Markdown.inline_markup (b.text);
+            lbl.set_markup (b.heading > 0 ? Markdown.heading_markup (b.heading, inline) : inline);
+            lbl.wrap = true;
+            lbl.selectable = true;
+            lbl.xalign = 0;
+            lbl.yalign = 0;
+            lbl.max_width_chars = 42;
+            wrapper.append (lbl);
+        }
         return wrapper;
     }
 
@@ -138,30 +253,45 @@ public class Iide.OpenCodeChatView : Gtk.Box {
             expander.add_css_class ("chat-tool-error");
         }
 
-        var details_text = "";
+        // Развёрнутый вид: читаемые аргументы/результат/ошибка с настоящими
+        // переносами, естественная высота (без внутреннего скролла).
+        // Сырой кадр события — только если вразумительного вывода нет.
+        var content = new Gtk.Box (Gtk.Orientation.VERTICAL, 6);
         if (item.input_text != "") {
-            details_text += "INPUT:\n" + item.input_text + "\n\n";
+            content.append (make_io_block (_("Аргументы"), item.input_text, true));
         }
-        details_text += item.details == "" ? "—" : item.details;
-
-        var details_label = new Gtk.Label (details_text);
-        details_label.wrap = true;
-        details_label.wrap_mode = Pango.WrapMode.CHAR;
-        details_label.xalign = 0;
-        details_label.yalign = 0;
-        details_label.selectable = true;
-        details_label.add_css_class ("chat-tool-details");
-        details_label.add_css_class ("monospace");
-        details_label.add_css_class ("dim-label");
-
-        var details_scroll = new Gtk.ScrolledWindow ();
-        details_scroll.vexpand = false;
-        details_scroll.min_content_height = 0;
-        details_scroll.max_content_height = 180;
-        details_scroll.set_child (details_label);
-        expander.set_child (details_scroll);
+        if (item.message != "") {
+            content.append (make_io_block (_("Ошибка"), item.message, false));
+        }
+        if (item.output_text != "") {
+            content.append (make_io_block (_("Результат"), item.output_text, false));
+        }
+        if (item.input_text == "" && item.output_text == "" && item.message == "") {
+            content.append (make_io_block ("RAW", item.details == "" ? "—" : item.details, true));
+        }
+        expander.set_child (content);
 
         return expander;
+    }
+
+    private Gtk.Widget make_io_block (string title, string text, bool mono) {
+        var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 2);
+        var head = new Gtk.Label (title);
+        head.xalign = 0;
+        head.add_css_class ("dim-label");
+        var lbl = new Gtk.Label (text);
+        lbl.wrap = true;
+        lbl.wrap_mode = Pango.WrapMode.CHAR;
+        lbl.selectable = true;
+        lbl.xalign = 0;
+        lbl.yalign = 0;
+        lbl.max_width_chars = 100;
+        if (mono) {
+            lbl.add_css_class ("chat-md-code");
+        }
+        box.append (head);
+        box.append (lbl);
+        return box;
     }
 
     private Gtk.Widget make_permission_row (ChatPermissionItem item) {
@@ -218,24 +348,182 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         return box;
     }
 
+    // Форма-опрос (вопрос инструмента question): заголовок, поля с вариантами,
+    // свой вариант, кнопка ответа (одна на форму) и отмена. После ответа —
+    // свёрнутая строка с результатом
+    private Gtk.Widget make_form_row (ChatFormItem item) {
+        var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 8);
+        box.add_css_class ("chat-permission");
+        box.add_css_class ("chat-form");
+
+        string icon = "";
+        if (item.state == "answered") {
+            icon = "✅ ";
+        } else if (item.state == "cancelled") {
+            icon = "🚫 ";
+        } else {
+            icon = "❓ ";
+        }
+        var head = new Gtk.Label (icon + item.title);
+        head.wrap = true;
+        head.xalign = 0;
+        head.selectable = true;
+        head.add_css_class ("title-4");
+        box.append (head);
+
+        if (item.state == "answered" || item.state == "cancelled") {
+            var res = new Gtk.Label (item.answer_summary != "" ? item.answer_summary
+                                                               : (item.state == "answered"
+                                                                  ? _("Отвечено") : _("Отменено")));
+            res.wrap = true;
+            res.xalign = 0;
+            res.selectable = true;
+            res.add_css_class ("dim-label");
+            box.append (res);
+            return box;
+        }
+
+        var submit = new Gtk.Button.with_label (_("Ответить"));
+        submit.add_css_class ("suggested-action");
+
+        foreach (var f in item.form.fields) {
+            box.append (make_form_field (item, f, submit));
+        }
+
+        var actions = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 6);
+        submit.sensitive = item.all_required_filled () && item.state == "pending";
+        submit.clicked.connect (() => {
+            model.form_reply_requested (item.fid, item.answer_json ());
+        });
+        var skip = new Gtk.Button.with_label (_("Отклонить"));
+        skip.add_css_class ("flat");
+        skip.clicked.connect (() => {
+            model.form_cancel_requested (item.fid);
+        });
+        actions.append (submit);
+        actions.append (skip);
+        box.append (actions);
+
+        if (item.state == "sent") {
+            var sent = new Gtk.Label (_("Ответ отправлен…"));
+            sent.xalign = 0;
+            sent.add_css_class ("dim-label");
+            box.append (sent);
+        } else if (item.state == "failed") {
+            var err = new Gtk.Label (_("Отправка ответа не удалась — попробуйте снова"));
+            err.xalign = 0;
+            err.add_css_class ("dim-label");
+            box.append (err);
+        }
+        return box;
+    }
+
+    private Gtk.Widget make_form_field (ChatFormItem item, OpenCodeFormField f,
+                                        Gtk.Button submit) {
+        var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 4);
+
+        var qtext = f.title != "" ? f.title : f.description;
+        if (qtext != "") {
+            var q = new Gtk.Label (qtext);
+            q.wrap = true;
+            q.xalign = 0;
+            q.selectable = true;
+            box.append (q);
+        }
+        if (f.title != "" && f.description != "" && f.description != f.title) {
+            var d = new Gtk.Label (f.description);
+            d.wrap = true;
+            d.xalign = 0;
+            d.selectable = true;
+            d.add_css_class ("dim-label");
+            box.append (d);
+        }
+
+        if (!f.options.is_empty && f.field_type != "boolean") {
+            var flow = new Gtk.FlowBox ();
+            flow.selection_mode = Gtk.SelectionMode.NONE;
+            flow.max_children_per_line = 3;
+            flow.column_spacing = 6;
+            flow.row_spacing = 4;
+            foreach (var opt in f.options) {
+                var btn = new Gtk.Button.with_label (opt.label != "" ? opt.label : opt.value);
+                btn.add_css_class (item.is_picked (f.key, opt.value)
+                                   ? "suggested-action" : "flat");
+                if (opt.description != "") {
+                    btn.tooltip_text = opt.description;
+                }
+                btn.clicked.connect (() => {
+                    item.pick (f, opt.value);
+                });
+                flow.append (btn);
+            }
+            box.append (flow);
+        } else if (f.field_type == "boolean") {
+            var yes_no = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 6);
+            var yes = new Gtk.Button.with_label (_("Да"));
+            var no = new Gtk.Button.with_label (_("Нет"));
+            yes.add_css_class (item.is_picked (f.key, "true") ? "suggested-action" : "flat");
+            no.add_css_class (item.is_picked (f.key, "false") ? "suggested-action" : "flat");
+            yes.clicked.connect (() => item.pick (f, "true"));
+            no.clicked.connect (() => item.pick (f, "false"));
+            yes_no.append (yes);
+            yes_no.append (no);
+            box.append (yes_no);
+        }
+
+        // свой вариант (custom) либо свободный ввод для строки/числа
+        bool needs_entry = f.custom || f.options.is_empty;
+        if (needs_entry) {
+            var entry = new Gtk.Entry ();
+            entry.text = item.get_custom (f.key);
+            entry.has_frame = true;
+            if (f.placeholder != "") {
+                entry.placeholder_text = f.placeholder;
+            } else if (f.custom || !f.options.is_empty) {
+                entry.placeholder_text = f.field_type == "multiselect"
+                                         ? _("свой вариант (Enter — добавить)")
+                                         : _("свой вариант…");
+            }
+            if (f.field_type == "number" || f.field_type == "integer") {
+                entry.set_input_purpose (Gtk.InputPurpose.DIGITS);
+            }
+            entry.changed.connect (() => {
+                item.set_custom (f.key, entry.text);
+                // строку не пересобираем (иначе теряется ввод) — только кнопку
+                submit.sensitive = item.all_required_filled ();
+            });
+            if (f.field_type == "multiselect") {
+                // Enter по полю — добавить свой вариант в список выбранных
+                entry.activate.connect (() => {
+                    var text = entry.text.strip ();
+                    if (text != "") {
+                        item.pick (f, text);
+                        entry.set_text ("");
+                        item.set_custom (f.key, "");
+                        submit.sensitive = item.all_required_filled ();
+                    }
+                });
+            }
+            box.append (entry);
+        }
+        return box;
+    }
+
     // -------------------------------------------------------------------
-    // Автоскролл к низу, если пользователь и так внизу
+    // Автоскролл
     // -------------------------------------------------------------------
 
     private void scroll_to_bottom_if_near () {
-        var adj = this.scroller.vadjustment;
-        if (adj == null) {
+        if (!follow_bottom) {
             return;
         }
-        var distance = adj.get_upper () - (adj.get_value () + adj.get_page_size ());
-        if (distance < 96) {
-            Idle.add (() => {
-                var a = this.scroller.vadjustment;
-                if (a != null) {
-                    a.set_value (a.get_upper ());
-                }
-                return Source.REMOVE;
-            });
-        }
+        // прокрутка после завершения раскладки текущего цикла событий
+        Idle.add (() => {
+            var adj = scroller.vadjustment;
+            if (adj.upper > adj.page_size) {
+                adj.set_value (adj.upper - adj.page_size);
+            }
+            return Source.REMOVE;
+        });
     }
 }

@@ -10,7 +10,8 @@
 // -------------------------------------------------------------------
 
 public class Iide.ChatItemBase : GLib.Object {
-    // содержимое изменилось — модель батчит обновления через items_changed
+    // содержимое изменилось — ChatView пересобирает строку на месте;
+    // модель по этому сигналу батчит только автоскролл (stream_refreshed)
     public signal void content_changed ();
 }
 
@@ -36,7 +37,9 @@ public class Iide.ChatToolItem : Iide.ChatItemBase {
     public string call_id { get; set; default = ""; }
     public string title { get; set; default = ""; }
     public string state { get; set; default = "running"; } // running | success | error
-    public string input_text { get; set; default = ""; }   // аргументы (input.ended/called)
+    public string input_text { get; set; default = ""; }   // аргументы (decoded, не JSON-сырьё)
+    public string output_text { get; set; default = ""; }  // результат (content[] текстом)
+    public string message { get; set; default = ""; }      // сообщение ошибки
     public string details { get; set; default = ""; }      // сырой JSON для отладки
 
     public void update (string? state, string? details) {
@@ -60,6 +63,185 @@ public class Iide.ChatPermissionItem : Iide.ChatItemBase {
 
     public void set_reply (string state) {
         this.state = state;
+        content_changed ();
+    }
+}
+
+// Форма-опрос (form.created) — так v2 отдаёт вопросы инструмента question:
+// поля с вариантами ответа, у string-поля custom=true разрешает свой вариант.
+// pending → sent → answered|cancelled; выбранные значения живут здесь, чтобы
+// пересборка строки в ChatView их не теряла
+public class Iide.ChatFormItem : Iide.ChatItemBase {
+    public string fid { get; private set; default = ""; }
+    public string title { get; private set; default = ""; }
+    public OpenCodeFormInfo form { get; private set; }
+    public string state { get; private set; default = "pending"; }
+    public string answer_summary { get; private set; default = ""; }
+
+    private Gee.HashMap<string, Gee.ArrayList<string>> picked;
+    private Gee.HashMap<string, string> custom_text;
+
+    public ChatFormItem (OpenCodeFormInfo form) {
+        this.form = form;
+        this.fid = form.fid;
+        this.title = form.title != "" ? form.title : _("Вопрос");
+        this.picked = new Gee.HashMap<string, Gee.ArrayList<string>> ();
+        this.custom_text = new Gee.HashMap<string, string> ();
+    }
+
+    public Gee.ArrayList<string> values_of (string key) {
+        if (!picked.has_key (key)) {
+            picked[key] = new Gee.ArrayList<string> ();
+        }
+        return picked[key];
+    }
+
+    public bool is_picked (string key, string value) {
+        return values_of (key).contains (value);
+    }
+
+    public string get_custom (string key) {
+        return custom_text.has_key (key) ? custom_text[key] : "";
+    }
+
+    // текст своего варианта: без content_changed — иначе поле ввода
+    // пересоберётся прямо во время ввода и потеряет фокус/незавершённый ввод;
+    // чувствительность кнопки отправки пересчитывает сам ChatView
+    public void set_custom (string key, string text) {
+        custom_text[key] = text;
+    }
+
+    // multiselect — переключение, остальные поля — одиночный выбор
+    public void pick (OpenCodeFormField f, string value) {
+        var list = values_of (f.key);
+        bool multi = f.field_type == "multiselect";
+        if (list.contains (value)) {
+            if (multi) {
+                list.remove (value);
+            }
+        } else {
+            if (multi) {
+                list.add (value);
+            } else {
+                list.clear ();
+                list.add (value);
+                if (get_custom (f.key) != "") {
+                    custom_text[f.key] = "";
+                }
+            }
+        }
+        content_changed ();
+    }
+
+    public bool all_required_filled () {
+        if (form.fields.is_empty) {
+            return false;
+        }
+        foreach (var f in form.fields) {
+            if (!f.required) {
+                continue;
+            }
+            if (values_of (f.key).is_empty && get_custom (f.key) == "") {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // {"answer":{...}} по форме: Form.Value — строка/число/bool/массив строк
+    public string answer_json () {
+        var b = new Json.Builder ();
+        b.begin_object ();
+        foreach (var f in form.fields) {
+            var list = values_of (f.key);
+            var free = get_custom (f.key);
+            b.set_member_name (f.key);
+            switch (f.field_type) {
+            case "multiselect":
+                b.begin_array ();
+                foreach (var v in list) {
+                    b.add_string_value (v);
+                }
+                if (free != "") {
+                    b.add_string_value (free);
+                }
+                b.end_array ();
+                break;
+            case "boolean":
+                b.add_boolean_value (list.contains ("true"));
+                break;
+            case "number":
+            case "integer":
+                string raw = list.is_empty ? free : list[0];
+                double dv = double.parse (raw);
+                if (f.field_type == "integer") {
+                    b.add_int_value ((int64) dv);
+                } else {
+                    b.add_double_value (dv);
+                }
+                break;
+            default:
+                b.add_string_value (list.is_empty ? free : list[0]);
+                break;
+            }
+        }
+        b.end_object ();
+        var gen = new Json.Generator ();
+        gen.root = b.get_root ();
+        return gen.to_data (null);
+    }
+
+    // свёрнутый вид после ответа: «Выбор цвета: red — «Красный»»
+    public string summary_of (Json.Object? answer) {
+        var parts = new Gee.ArrayList<string> ();
+        foreach (var f in form.fields) {
+            var shown = new Gee.ArrayList<string> ();
+            if (answer != null && answer.has_member (f.key)) {
+                var node = answer.get_member (f.key);
+                if (node.get_node_type () == Json.NodeType.ARRAY) {
+                    foreach (var v in node.get_array ().get_elements ()) {
+                        shown.add (value_to_text (v));
+                    }
+                } else {
+                    shown.add (value_to_text (node));
+                }
+            } else {
+                shown.@clear ();
+                shown.@add_all (values_of (f.key));
+                if (shown.is_empty && get_custom (f.key) != "") {
+                    shown.add (get_custom (f.key));
+                }
+            }
+            if (!shown.is_empty) {
+                var label = f.title != "" ? f.title : f.key;
+                parts.add (label + ": " + string.joinv (", ", shown.to_array ()));
+            }
+        }
+        return string.joinv ("; ", parts.to_array ());
+    }
+
+    private static string value_to_text (Json.Node n) {
+        var vt = n.get_value_type ();
+        if (vt == typeof (int64)) {
+            return "%lld".printf (n.get_value ().get_int64 ());
+        }
+        if (vt == typeof (double)) {
+            return "%.6g".printf (n.get_double ());
+        }
+        if (vt == typeof (bool)) {
+            return n.get_boolean () ? _("да") : _("нет");
+        }
+        if (vt == typeof (string)) {
+            return n.get_string ();
+        }
+        return "";
+    }
+
+    public void mark (string new_state, string? summary) {
+        this.state = new_state;
+        if (summary != null) {
+            this.answer_summary = summary;
+        }
         content_changed ();
     }
 }
@@ -100,6 +282,14 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     // Ответы на permission-запросы из UI (кнопки в ChatView) — сервис-слой
     // транслирует их в REST
     public signal void permission_reply_requested (string request_id, string decision);
+    // ответы на форму-опрос из UI (кнопки в ChatView) — сервис-слой в REST
+    public signal void form_reply_requested (string form_id, string answer_json);
+    public signal void form_cancel_requested (string form_id);
+
+    // Пакетное «во время стриминга что-то изменилось» — нужен только для
+    // автоскролла; сами строки ChatView пересобирает по content_changed айтема
+    // (GtkListView на items_changed по позиции bind не перевыпускает — отказались)
+    public signal void stream_refreshed ();
 
     private weak WindowSession session;
     private weak LoggerService logger;
@@ -111,7 +301,6 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     private weak ChatUsageItem? current_usage = null;
 
     private Gee.HashMap<string, ChatToolItem> tool_items;
-    private Gee.ArrayList<ChatItemBase> dirty;
     private uint refresh_source_id = 0;
 
     public OpenCodeChatModel (WindowSession session) {
@@ -119,7 +308,6 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         this.logger = session.logger_service;
         this.items = new GLib.ListStore (typeof (ChatItemBase));
         this.tool_items = new Gee.HashMap<string, ChatToolItem> ();
-        this.dirty = new Gee.ArrayList<ChatItemBase> ();
     }
 
     public void attach_session (string sid) {
@@ -133,7 +321,6 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         current_reasoning = null;
         current_status = null;
         current_usage = null;
-        dirty.clear ();
     }
 
     public void add_user_message (string text) {
@@ -153,6 +340,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 tool.title = p.title != "" ? p.title : _("Инструмент");
                 tool.state = p.state != "" ? p.state : "unknown";
                 tool.input_text = p.input_text;
+                tool.output_text = p.output_text;
                 tool.details = p.details;
                 add_item (tool);
                 break;
@@ -238,7 +426,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             if (item != null) {
                 var input_full = str_member (data, { "text" });
                 if (input_full != null && input_full != "") {
-                    item.input_text = input_full;
+                    item.input_text = OpenCodeClient.format_input_string (input_full);
                     item.content_changed ();
                 }
             }
@@ -262,6 +450,15 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             break;
         case "permission.asked":
             add_permission_from_event (data);
+            break;
+        case "form.created":
+            add_form_from_event (data);
+            break;
+        case "form.replied":
+            mark_form_settled (data, "answered");
+            break;
+        case "form.cancelled":
+            mark_form_settled (data, "cancelled");
             break;
         case "session.usage.updated":
             update_usage (data);
@@ -357,6 +554,32 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             tool_items.set (call_id, item);
             add_item (item);
         }
+        // аргументы из called (input-объект) — в читаемый вид вместо JSON-сырья
+        if (data != null && data.has_member ("input")) {
+            var in_node = data.get_member ("input");
+            if (in_node != null && in_node.get_node_type () == Json.NodeType.OBJECT) {
+                var fmt = OpenCodeClient.format_input_members (in_node.get_object ());
+                if (fmt != "") {
+                    item.input_text = fmt;
+                }
+            }
+        }
+        // вывод и текст ошибки — декодированные, с настоящими переносами
+        var out = OpenCodeClient.join_text_content (data, "content");
+        if (out != "") {
+            item.output_text = out;
+        }
+        if (state == "error" && data != null && data.has_member ("error")) {
+            var err_node = data.get_member ("error");
+            if (err_node != null && err_node.get_node_type () == Json.NodeType.OBJECT) {
+                var eo = err_node.get_object ();
+                var em = eo.has_member ("message") && eo.get_member ("message").get_value_type () == typeof (string)
+                    ? eo.get_string_member ("message") : null;
+                if (em != null) {
+                    item.message = em;
+                }
+            }
+        }
         item.update (state, raw_source);
         return item;
     }
@@ -384,6 +607,80 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         item.resources = info.resources;
         item.message = info.message;
         add_item (item);
+    }
+
+    // --- формы-опросы (вопросы question): form.created / replied / cancelled ---
+
+    private void add_form_from_event (Json.Object? data) {
+        var info = OpenCodeClient.form_from_event (data);
+        if (info == null || info.fid == "") {
+            return;
+        }
+        if (find_form (info.fid) != null) {
+            return;  // дубль: мог уже прийти из REST-восстановления
+        }
+        add_item (new ChatFormItem (info));
+    }
+
+    // Восстановление незакрытых опросов из GET /api/session/{sid}/form
+    public void add_form (OpenCodeFormInfo info) {
+        if (info == null || info.fid == "" || find_form (info.fid) != null) {
+            return;
+        }
+        add_item (new ChatFormItem (info));
+    }
+
+    public ChatFormItem? find_form (string fid) {
+        for (uint i = 0; i < items.n_items; i++) {
+            var it = items.get_item (i) as ChatFormItem;
+            if (it != null && it.fid == fid) {
+                return it;
+            }
+        }
+        return null;
+    }
+
+    private void mark_form_settled (Json.Object? data, string state) {
+        var fid = str_member (data, { "id" });
+        if (fid == null || fid == "") {
+            return;
+        }
+        var it = find_form (fid);
+        if (it == null) {
+            return;
+        }
+        var esid = str_member (data, { "sessionID" });
+        if (esid != null && esid != "" && session_id != "" && esid != session_id) {
+            return;
+        }
+        Json.Object? answer = null;
+        if (data != null && data.has_member ("answer") &&
+            data.get_member ("answer").get_node_type () == Json.NodeType.OBJECT) {
+            answer = data.get_member ("answer").get_object ();
+        }
+        it.mark (state, it.summary_of (answer));
+    }
+
+    public int count_pending_permissions () {
+        int n = 0;
+        for (uint i = 0; i < items.n_items; i++) {
+            var it = items.get_item (i) as ChatPermissionItem;
+            if (it != null && it.state == "pending") {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    public int count_pending_forms () {
+        int n = 0;
+        for (uint i = 0; i < items.n_items; i++) {
+            var it = items.get_item (i) as ChatFormItem;
+            if (it != null && (it.state == "pending" || it.state == "sent")) {
+                n++;
+            }
+        }
+        return n;
     }
 
     public void mark_permission_replied (string request_id, string state) {
@@ -444,31 +741,17 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     }
 
     // -------------------------------------------------------------------
-    // Батчинг обновлений: content_changed -> items_changed по позиции
+    // Батчинг автоскролла: content_changed -> stream_refreshed раз в 80 мс
     // -------------------------------------------------------------------
 
     private void schedule_refresh (ChatItemBase item) {
-        if (!dirty.contains (item)) {
-            dirty.add (item);
-        }
         if (refresh_source_id != 0) {
             return;
         }
         refresh_source_id = Timeout.add (80, () => {
             refresh_source_id = 0;
-            flush_dirty ();
+            stream_refreshed ();
             return Source.REMOVE;
         });
-    }
-
-    private void flush_dirty () {
-        var batch = dirty;
-        dirty = new Gee.ArrayList<ChatItemBase> ();
-        foreach (var item in batch) {
-            uint position;
-            if (items.find (item, out position)) {
-                items.items_changed (position, 1, 1);
-            }
-        }
     }
 }

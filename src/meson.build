@@ -59,6 +59,7 @@ iide_sources = [
     'Services/OpenCode/OpenCodeChatModel.vala',
     'Services/OpenCode/OpenCodeService.vala',
     'Widgets/Panels/OpenCode/OpenCodeChatView.vala',
+    'Widgets/Panels/OpenCode/OpenCodeMarkdown.vala',
     'Widgets/Panels/OpenCode/OpenCodePromptInput.vala',
     'Widgets/Panels/OpenCode/OpenCodePanel.vala',
     'Services/Utils.vala',
