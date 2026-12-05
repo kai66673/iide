@@ -109,11 +109,24 @@ public class Iide.OpenCodeChatView : Gtk.Box {
     }
 
     private Gtk.Widget make_tool_row (ChatToolItem item) {
-        var state_label = item.state == "success" ? _("успешно")
-                        : item.state == "error" ? _("ошибка")
-                        : _("выполняется…");
+        string state_label;
+        switch (item.state) {
+        case "success":
+            state_label = _("успешно");
+            break;
+        case "error":
+            state_label = _("ошибка");
+            break;
+        case "running":
+            state_label = _("выполняется…");
+            break;
+        default:
+            // состояния из истории (replay) могут быть иными — показываем как есть
+            state_label = item.state;
+            break;
+        }
         var title = item.title;
-        if (item.state == "running") {
+        if (item.state != "success") {
             title += " · " + state_label;
         }
 

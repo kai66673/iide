@@ -51,6 +51,11 @@
 - Есть ненаблюдаемые в ChatModel типы: `session.step.*`, `session.inbox.*`,
   `session.renamed` (уходят в debug-лог) — на них можно позже перевести
   индикатор «first-token».
+- **Bootstrap-кластер (`project.updated`, `agent.updated`, ...) при подключении
+  SSE приходит не всегда** — повторное подключение к уже отвечавшему серверу
+  даёт только `server.connected`. Значит `projectID` нельзя ждать от события:
+  основной фильтр истории — `location.directory == корень проекта`, а
+  `project_id` подхватывается опционально (событие или ответ create_session).
 - `session.tool.*` в прогоне не попадались (пинг без инструментов) — имена полей
   call-id по-прежнему догадка (`callID|callId|toolCallID|id`).
 - Replay `GET /api/session/{sid}/message`: assistant-сообщение с `content`
@@ -91,8 +96,9 @@
 - `PromptInput` — GtkSourceView; Enter=отправить, Shift+Enter=newline;
   кнопка interrupt; чекбоксы «приложить активный файл/выделение»
   (`Prompt.FileAttachment` в схеме); комбобоксы модели/агента
-- Сессии: toolbar «новая сессия» + popover истории (`GET /api/session`);
-  текущую сессию хранить в `.iide/workspace.json`
+- Сессии: toolbar «новая сессия» + popover истории (`GET /api/session`,
+  фильтр по `location.directory`/projectID — отдаётся глобальный список!);
+  текущую сессию храним в `.iide/opencode.json` (не в workspace.json)
 
 ### Инфраструктура
 
@@ -145,5 +151,5 @@
 - [x] `PreferencesDialog` — страница OpenCode (вкл/автостарт/путь к бинарю)
 - [x] Экшены: `show-opencode-panel`, `opencode-new-chat` (без дефолтных клавиш)
 - [x] Состояние сессии: `.iide/opencode.json` (отдельный файл, не workspace.json), запись при смене сессии
-- [ ] Сессии: popover истории (фильтр по projectID!), replay через `GET /api/session/{sid}/message`
+- [x] Сессии: popover истории (фильтр location.directory/projectID), replay через `GET /api/session/{sid}/message` (сортировка по time.created)
 - [ ] (опция) fallback-TUI вкладка

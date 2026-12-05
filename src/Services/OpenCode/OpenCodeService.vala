@@ -27,6 +27,13 @@ public class Iide.OpenCodeService : GLib.Object {
 
     public string current_session_id { get; private set; default = ""; }
 
+    // ID проекта от сервера (прилетает bootstrap-событием project.updated) —
+    // им фильтруем глобальный список сессий; листинг отдаёт и location.directory,
+    // это запасной фильтр
+    public string project_id { get; private set; default = ""; }
+
+    private bool restored_pending = false; // ждём сервер, чтобы подгрузить историю
+
     private OpenCodeState _state = OpenCodeState.OFF;
     public OpenCodeState state { get { return _state; } }
 
@@ -78,6 +85,16 @@ public class Iide.OpenCodeService : GLib.Object {
         event_stream.event.connect ((type, data, source) => {
             chat_model.handle_event (type, data, source);
             switch (type) {
+            case "project.updated":
+                if (data != null && data.has_member ("id") &&
+                    data.get_member ("id").get_value_type () == typeof (string)) {
+                    var pid = data.get_string_member ("id");
+                    if (pid != "" && pid != project_id) {
+                        project_id = pid;
+                        logger.info (LOG_DOMAIN, "ID проекта от сервера: " + pid);
+                    }
+                }
+                break;
             case "session.execution.started":
                 set_state (OpenCodeState.BUSY);
                 break;
@@ -126,6 +143,9 @@ public class Iide.OpenCodeService : GLib.Object {
             logger.info (LOG_DOMAIN, "Health-check пройден: " + url);
             server.mark_ready ();
             event_stream.start (url);
+            if (restored_pending) {
+                replay_restored.begin ();
+            }
         } else {
             logger.error (LOG_DOMAIN, "Health-check /api/info не прошёл");
             server.stop ();
@@ -162,8 +182,10 @@ public class Iide.OpenCodeService : GLib.Object {
                 return;
             }
             current_session_id = sid;
+            restored_pending = false;
             chat_model.attach_session (sid);
             persist_session ();
+            adopt_project_hint ();
         }
         chat_model.add_user_message (trimmed);
         set_state (OpenCodeState.BUSY);
@@ -175,8 +197,10 @@ public class Iide.OpenCodeService : GLib.Object {
             var fresh_sid = yield client.create_session ();
             if (fresh_sid != null) {
                 current_session_id = fresh_sid;
+                restored_pending = false;
                 chat_model.attach_session (fresh_sid);
                 persist_session ();
+                adopt_project_hint ();
                 ok = yield client.send_prompt (fresh_sid, trimmed);
             }
         }
@@ -190,8 +214,82 @@ public class Iide.OpenCodeService : GLib.Object {
 
     public void new_conversation () {
         current_session_id = "";
+        restored_pending = false;
         chat_model.new_conversation ();
         persist_session ();
+    }
+
+    // Подгрузка истории восстановленной сессии — сразу после первого
+    // успешного health-check. Если к этому моменту в чате уже есть содержимое
+    // (пользователь успел отправить промпт) — историю не подтираем.
+    private async void replay_restored () {
+        restored_pending = false;
+        if (current_session_id == "") {
+            return;
+        }
+        if (chat_model.items.n_items > 0) {
+            return;
+        }
+        var parts = yield client.list_messages (current_session_id);
+        if (chat_model.items.n_items > 0) {
+            return;
+        }
+        if (parts.is_empty) {
+            chat_model.add_note (_("История прежней сессии недоступна"));
+            return;
+        }
+        chat_model.replay (parts);
+    }
+
+    // Список сессий этого проекта: сервер отдаёт глобальный список,
+    // фильтруем по project_id (из события project.updated) или по
+    // location.directory == корень проекта
+    public async Gee.ArrayList<OpenCodeSessionInfo> list_recent_sessions () {
+        var result = new Gee.ArrayList<OpenCodeSessionInfo> ();
+        if (!yield ensure_running ()) {
+            return result;
+        }
+        var all = yield client.list_sessions ();
+        var root_path = session.get_project_root_path ();
+        foreach (var s in all) {
+            if (s.sid == "") {
+                continue;
+            }
+            if ((project_id != "" && s.project_id == project_id) ||
+                (s.location_dir != "" && s.location_dir == root_path)) {
+                result.add (s);
+            }
+        }
+        result.sort ((a, b) => {
+            if (a.time_updated != b.time_updated) {
+                return a.time_updated < b.time_updated ? 1 : -1;
+            }
+            return 0;
+        });
+        return result;
+    }
+
+    // Переключение на существующую сессию с подгрузкой её истории
+    public async bool switch_session (string sid) {
+        if (sid == "" || _state == OpenCodeState.BUSY) {
+            return false;
+        }
+        if (!yield ensure_running ()) {
+            chat_model.add_note (_("Сервер OpenCode недоступен"));
+            return false;
+        }
+        var parts = yield client.list_messages (sid);
+        restored_pending = false;
+        current_session_id = sid;
+        persist_session ();
+        chat_model.new_conversation ();
+        chat_model.attach_session (sid);
+        if (parts.is_empty) {
+            chat_model.add_note (_("Сообщений в этой сессии нет"));
+        } else {
+            chat_model.replay (parts);
+        }
+        return true;
     }
 
     public async void interrupt_current () {
@@ -237,7 +335,7 @@ public class Iide.OpenCodeService : GLib.Object {
             if (sid != null && sid != "") {
                 current_session_id = sid;
                 chat_model.attach_session (sid);
-                chat_model.add_note (_("Продолжаем прежнюю сессию OpenCode"));
+                restored_pending = true;
                 logger.info (LOG_DOMAIN, "Восстановлена сессия из .iide/opencode.json: " + sid);
             }
         } catch (GLib.Error e) {
@@ -263,6 +361,15 @@ public class Iide.OpenCodeService : GLib.Object {
             session_state_file ().replace_contents (json.data, null, false, FileCreateFlags.NONE, null);
         } catch (GLib.Error e) {
             logger.warning (LOG_DOMAIN, "Не удалось записать .iide/opencode.json: " + e.message);
+        }
+    }
+
+    // projectID из create_session — пригодляется, если событие project.updated
+    // ещё не приходило (bootstrap-кластер сервер отдаёт не при каждом подключении)
+    private void adopt_project_hint () {
+        if (project_id == "" && client.project_id_hint != "") {
+            project_id = client.project_id_hint;
+            logger.info (LOG_DOMAIN, "ID проекта из create_session: " + project_id);
         }
     }
 

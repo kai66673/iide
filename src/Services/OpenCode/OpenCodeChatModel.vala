@@ -22,7 +22,7 @@ public class Iide.ChatUserItem : Iide.ChatItemBase {
 
 // Текст ассистента или рассуждения — стримится дельтами
 public class Iide.ChatTextItem : ChatItemBase {
-    public string text { get; private set; default = ""; }
+    public string text { get; set; default = ""; }
     public bool is_reasoning { get; set; default = false; }
 
     public void append_delta (string delta) {
@@ -119,6 +119,32 @@ public class Iide.OpenCodeChatModel : GLib.Object {
 
     public void add_user_message (string text) {
         add_item (new ChatUserItem (text));
+    }
+
+    // Заполнение списка разложенной историей из REST (см. OpenCodeClient.list_messages)
+    public void replay (Gee.ArrayList<OpenCodeHistoryPart> parts) {
+        new_conversation ();
+        foreach (var p in parts) {
+            switch (p.role) {
+            case "user":
+                add_item (new ChatUserItem (p.text));
+                break;
+            case "tool":
+                var tool = new ChatToolItem ();
+                tool.title = p.title != "" ? p.title : _("Инструмент");
+                tool.state = p.state != "" ? p.state : "unknown";
+                tool.details = p.details;
+                add_item (tool);
+                break;
+            default:
+                var item = new ChatTextItem ();
+                item.is_reasoning = p.is_reasoning;
+                item.text = p.text;
+                add_item (item);
+                break;
+            }
+        }
+        logger.info (LOG_DOMAIN, "История подгружена: частей %d, сессия %s".printf (parts.size, session_id));
     }
 
     public void add_note (string text) {

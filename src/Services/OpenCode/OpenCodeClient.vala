@@ -6,6 +6,29 @@
  * неизвестные поля пропускаем, ошибки не считаем фатальными.
  */
 
+// Краткая сводка сессии из GET /api/session (для popover истории)
+public class Iide.OpenCodeSessionInfo : GLib.Object {
+    public string sid { get; set; default = ""; }
+    public string title { get; set; default = ""; }
+    public string project_id { get; set; default = ""; }
+    public string location_dir { get; set; default = ""; }
+    public int64 time_updated { get; set; default = 0; }
+    public double cost { get; set; default = 0.0; }
+}
+
+// Одна часть истории из GET /api/session/{sid}/message, разложенная
+// по ролям: user | assistant (text/reasoning) | tool
+public class Iide.OpenCodeHistoryPart : GLib.Object {
+    public string role { get; set; default = "assistant"; }
+    public string text { get; set; default = ""; }
+    public bool is_reasoning { get; set; default = false; }
+    public string title { get; set; default = ""; }   // для tool
+    public string state { get; set; default = ""; }   // для tool
+    public string details { get; set; default = ""; } // сырой JSON part у tool
+    public int64 time_created { get; set; default = 0; }
+    public int seq { get; set; default = 0; }         // исходный порядок при тайт-стивах
+}
+
 public class Iide.OpenCodeClient : GLib.Object {
     private const string LOG_DOMAIN = "OPENCODE-HTTP";
 
@@ -16,6 +39,8 @@ public class Iide.OpenCodeClient : GLib.Object {
     private string auth_value = "";
 
     public bool has_endpoint { get { return base_url != ""; } }
+    // projectID из последнего ответа create_session (нужен до первой активности)
+    public string project_id_hint { get; private set; default = ""; }
 
     public OpenCodeClient (LoggerService logger) {
         this.logger = logger;
@@ -104,6 +129,10 @@ public class Iide.OpenCodeClient : GLib.Object {
         if (root == null) {
             return null;
         }
+        var pid = walk_string (root, { "data", "projectID" });
+        if (pid != null && pid != "") {
+            project_id_hint = pid;
+        }
         return walk_string (root, { "data", "id" });
     }
 
@@ -125,6 +154,192 @@ public class Iide.OpenCodeClient : GLib.Object {
     public async bool interrupt_session (string session_id) {
         var root = yield request_json ("POST", "/api/session/" + session_id + "/interrupt", "{}");
         return root != null;
+    }
+
+    // GET /api/session — список сессий (сервер отдаёт глобальный список,
+    // фильтрация по проекту — на уровне сервиса)
+    public async Gee.ArrayList<OpenCodeSessionInfo> list_sessions () {
+        var result = new Gee.ArrayList<OpenCodeSessionInfo> ();
+        var root = yield request_json ("GET", "/api/session", null);
+        foreach (var element in data_array (root)) {
+            if (element.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var o = element.get_object ();
+            var info = new OpenCodeSessionInfo ();
+            info.sid = string_member (o, "id") ?? "";
+            if (info.sid == "") {
+                continue;
+            }
+            info.title = string_member (o, "title") ?? "";
+            info.project_id = string_member (o, "projectID") ?? "";
+            var loc = object_member (o, "location");
+            if (loc != null) {
+                info.location_dir = string_member (loc, "directory") ?? "";
+            }
+            var time = object_member (o, "time");
+            if (time != null) {
+                info.time_updated = int64_member (time, "updated");
+                if (info.time_updated == 0) {
+                    info.time_updated = int64_member (time, "created");
+                }
+            }
+            var cost_node = o.has_member ("cost") ? o.get_member ("cost") : null;
+            if (cost_node != null &&
+                (cost_node.get_value_type () == typeof (double) || cost_node.get_value_type () == typeof (int64))) {
+                info.cost = cost_node.get_double ();
+            }
+            result.add (info);
+        }
+        return result;
+    }
+
+    // GET /api/session/{sid}/message — история сообщений, разложенная в
+    // плоский список частей в хронологическом порядке
+    public async Gee.ArrayList<OpenCodeHistoryPart> list_messages (string session_id) {
+        var parts = new Gee.ArrayList<OpenCodeHistoryPart> ();
+        var root = yield request_json ("GET", "/api/session/" + session_id + "/message", null);
+        int seq = 0;
+        foreach (var element in data_array (root)) {
+            if (element.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var m = element.get_object ();
+            var msg_type = string_member (m, "type") ?? "";
+            int64 msg_time = 0;
+            var time = object_member (m, "time");
+            if (time != null) {
+                msg_time = int64_member (time, "created");
+            }
+            switch (msg_type) {
+            case "user":
+                var part = new OpenCodeHistoryPart ();
+                part.role = "user";
+                part.text = string_member (m, "text") ?? "";
+                part.time_created = msg_time;
+                part.seq = seq++;
+                parts.add (part);
+                break;
+            case "assistant":
+                var content = m.has_member ("content") ? m.get_member ("content") : null;
+                // content может быть массивом частей (проверено: reasoning/text)
+                if (content != null && content.get_node_type () == Json.NodeType.ARRAY) {
+                    foreach (var p in content.get_array ().get_elements ()) {
+                        if (p.get_node_type () != Json.NodeType.OBJECT) {
+                            continue;
+                        }
+                        var po = p.get_object ();
+                        var kind = string_member (po, "type") ?? "";
+                        var hp = new OpenCodeHistoryPart ();
+                        hp.time_created = msg_time;
+                        hp.seq = seq++;
+                        switch (kind) {
+                        case "text":
+                            hp.role = "assistant";
+                            hp.text = string_member (po, "text") ?? "";
+                            parts.add (hp);
+                            break;
+                        case "reasoning":
+                            hp.role = "assistant";
+                            hp.is_reasoning = true;
+                            hp.text = string_member (po, "text") ?? "";
+                            parts.add (hp);
+                            break;
+                        default:
+                            if (kind.contains ("tool")) {
+                                // формы tool-part в v2.4.5 не наблюдались — берём
+                                // что есть, сырой part уходит в details для отладки
+                                hp.role = "tool";
+                                hp.title = string_member (po, "tool") ??
+                                           string_member (po, "name") ??
+                                           string_member (po, "callID") ?? kind;
+                                var state_node = po.has_member ("state") ? po.get_member ("state") : null;
+                                if (state_node != null && state_node.get_node_type () == Json.NodeType.VALUE) {
+                                    hp.state = state_node.get_value_type () == typeof (string)
+                                        ? state_node.get_string () : "unknown";
+                                } else if (state_node != null && state_node.get_node_type () == Json.NodeType.OBJECT) {
+                                    hp.state = string_member (state_node.get_object (), "status") ?? "unknown";
+                                }
+                                var gen = new Json.Generator ();
+                                gen.root = p;
+                                hp.details = gen.to_data (null);
+                                parts.add (hp);
+                            } else {
+                                logger.debug (LOG_DOMAIN, "Неизвестный тип part в истории: " + kind);
+                            }
+                            break;
+                        }
+                    }
+                }
+                break;
+            default:
+                // "idle" и прочие служебные записи в чат не идут
+                break;
+            }
+        }
+        // ответ сервера не упорядочен (проверено) — сортируем по времени,
+        // при равенстве сохраняем исходный порядок через seq
+        parts.sort ((a, b) => {
+            if (a.time_created != b.time_created) {
+                return a.time_created < b.time_created ? -1 : 1;
+            }
+            return a.seq - b.seq;
+        });
+        return parts;
+    }
+
+    private Gee.ArrayList<Json.Node> data_array (Json.Node? root) {
+        var result = new Gee.ArrayList<Json.Node> ();
+        if (root == null || root.get_node_type () != Json.NodeType.OBJECT) {
+            return result;
+        }
+        var data = root.get_object ().get_member ("data");
+        if (data == null || data.get_node_type () != Json.NodeType.ARRAY) {
+            return result;
+        }
+        foreach (var node in data.get_array ().get_elements ()) {
+            result.add (node);
+        }
+        return result;
+    }
+
+    private string? string_member (Json.Object obj, string key) {
+        if (!obj.has_member (key)) {
+            return null;
+        }
+        var node = obj.get_member (key);
+        if (node == null || node.get_value_type () != typeof (string)) {
+            return null;
+        }
+        return node.get_string ();
+    }
+
+    private Json.Object? object_member (Json.Object obj, string key) {
+        if (!obj.has_member (key)) {
+            return null;
+        }
+        var node = obj.get_member (key);
+        if (node == null || node.get_node_type () != Json.NodeType.OBJECT) {
+            return null;
+        }
+        return node.get_object ();
+    }
+
+    private int64 int64_member (Json.Object obj, string key) {
+        if (!obj.has_member (key)) {
+            return 0;
+        }
+        var node = obj.get_member (key);
+        if (node == null) {
+            return 0;
+        }
+        if (node.get_value_type () == typeof (int64)) {
+            return obj.get_int_member (key);
+        }
+        if (node.get_value_type () == typeof (double)) {
+            return (int64) obj.get_double_member (key);
+        }
+        return 0;
     }
 
     public async Gee.ArrayList<string> list_agents () {
