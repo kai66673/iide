@@ -770,6 +770,26 @@ public class Iide.OpenCodeClient : GLib.Object {
                     }
                 }
                 break;
+            case "compaction":
+                // маркер сжатия контекста: сервер не удаляет старые сообщения
+                // из истории, а «прикрывает» их этим сообщением — по нему
+                // считаем окно после компакции; в чате оно заметкой.
+                // Форма (проверено на стенде): {type:"compaction", reason,
+                // status, summary(<текст свода>), model, tokens, cost, metadata}
+                var cp = new OpenCodeHistoryPart ();
+                cp.role = "compaction";
+                cp.msg_id = msg_id;
+                cp.title = string_member (m, "reason") ?? "";
+                cp.text = string_member (m, "summary") ?? string_member (m, "text") ?? "";
+                cp.tok_input = m_tok_in;
+                cp.tok_output = m_tok_out;
+                cp.tok_reasoning = m_tok_rea;
+                cp.tok_cache_read = m_tok_cr;
+                cp.tok_cache_write = m_tok_cw;
+                cp.time_created = msg_time;
+                cp.seq = seq++;
+                parts.add (cp);
+                break;
             default:
                 // "idle" и прочие служебные записи в чат не идут
                 break;

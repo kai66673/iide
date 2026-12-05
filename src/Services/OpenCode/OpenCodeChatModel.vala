@@ -344,6 +344,14 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 tool.details = p.details;
                 add_item (tool);
                 break;
+            case "compaction":
+                // исторический след компакции — иначе вслепую не узнать,
+                // была ли она в сессии
+                var why = p.title == "auto" ? _("автоматически")
+                          : (p.title == "manual" ? _("вручную") : "");
+                add_note (("🗜 " + _("Здесь сервер сжал контекст%s (до: ~%lld токенов)")).printf (
+                    why != "" ? " (" + why + ")" : "", p.tok_input + p.tok_cache_read));
+                break;
             default:
                 var item = new ChatTextItem ();
                 item.is_reasoning = p.is_reasoning;
@@ -462,6 +470,10 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             break;
         case "session.usage.updated":
             update_usage (data);
+            break;
+        case "session.compaction.delta":
+            // стриминг текста свода при компакции — своих карточек не делаем,
+            // service показывает компакцию заметками; не плодим и пачку debug-строк
             break;
         default:
             logger.debug (LOG_DOMAIN, "Событие: " + type + " " + raw_source);

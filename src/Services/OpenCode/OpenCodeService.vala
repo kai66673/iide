@@ -79,6 +79,14 @@ public class Iide.OpenCodeService : GLib.Object {
     // кэш: серверные команды и лимиты контекста моделей
     private Gee.ArrayList<OpenCodeCommandInfo> server_commands;
     private Gee.HashMap<string, int64?> limit_cache;
+    // измеренный вживую размер окна контекста по сессиям (sid → tokens
+    // последнего шага модели из session.step.ended); компакция его сбрасывает
+    private Gee.HashMap<string, int64?> live_window;
+    // сессии, где прямо сейчас идёт компакция (guard переключения на них не
+    // реагирует: смотреть compacting-сессию можно, закрывать там нечего)
+    private Gee.HashSet<string> compacting;
+    // компакция завершилась в фоновой сессии — заметку отдаём при входе
+    private Gee.HashSet<string> compacted_pending_note;
 
     public OpenCodeService (WindowSession session) {
         this.session = session;
@@ -86,6 +94,9 @@ public class Iide.OpenCodeService : GLib.Object {
         this.agents = new Gee.ArrayList<OpenCodeAgentInfo> ();
         this.server_commands = new Gee.ArrayList<OpenCodeCommandInfo> ();
         this.limit_cache = new Gee.HashMap<string, int64?> ();
+        this.live_window = new Gee.HashMap<string, int64?> ();
+        this.compacting = new Gee.HashSet<string> ();
+        this.compacted_pending_note = new Gee.HashSet<string> ();
 
         this.server = new OpenCodeServer (session);
         this.client = new OpenCodeClient (logger);
@@ -118,6 +129,8 @@ public class Iide.OpenCodeService : GLib.Object {
         server.process_exited.connect (() => {
             event_stream.stop ();
             client.clear_endpoint ();
+            compacting.clear ();
+            compacted_pending_note.clear ();
             if (_state == OpenCodeState.BUSY) {
                 chat_model.add_note (_("Сервер OpenCode завершился"));
             }
@@ -170,6 +183,15 @@ public class Iide.OpenCodeService : GLib.Object {
                 if (running_session_id != "" && (xsid == "" || xsid == running_session_id)) {
                     running_session_id = "";
                 }
+                // страховка: событие compaction.ended могло потеряться в SSE —
+                // терминальное исполнение закрывает и compacting-флаг, и
+                // недонесённую заметку отдаём при входе в сессию
+                if (xsid != "" && compacting.contains (xsid)) {
+                    compacting.remove (xsid);
+                    if (xsid != current_session_id) {
+                        compacted_pending_note.add (xsid);
+                    }
+                }
                 bool watching = xsid == "" || xsid == current_session_id;
                 if (_state == OpenCodeState.BUSY && (watching || running_session_id == "")) {
                     set_state (OpenCodeState.CONNECTED);
@@ -191,6 +213,9 @@ public class Iide.OpenCodeService : GLib.Object {
             case "session.usage.updated":
                 update_context_from_usage (data);
                 break;
+            case "session.step.ended":
+                update_window_from_step (data);
+                break;
             case "session.agent.selected":
                 // агент сменился (в т.ч. извне — TUI/CLI); форма {sessionID,agent}
                 if (data != null && data.has_member ("agent") &&
@@ -206,11 +231,62 @@ public class Iide.OpenCodeService : GLib.Object {
                     }
                 }
                 break;
-            case "session.compaction.ended":
-                // после сжатия контекста стало меньше — пересчитываем
-                if (current_session_id != "") {
-                    fetch_context_stats.begin (current_session_id);
+            case "session.compaction.started": {
+                // компакция — отдельное исполнение (сервер шлёт на неё свои
+                // execution.started/succeeded); замеры старого окна больше
+                // не действительны
+                var csid = event_session_id (data);
+                if (csid != "") {
+                    live_window.unset (csid);
+                    compacting.add (csid);
                 }
+                logger.info (LOG_DOMAIN, "Компакция: начало (%s, sid=%s)".printf (
+                    compaction_reason (data), csid));
+                if (csid == "" || csid == current_session_id) {
+                    chat_model.add_note (_("🗜 Сервер сжимает контекст…"));
+                }
+            }
+                break;
+            case "session.compaction.ended": {
+                var csid = event_session_id (data);
+                if (csid != "") {
+                    live_window.unset (csid);
+                    compacting.remove (csid);
+                }
+                // tokens в этом событии — расход самой компакции: её вход+кэш
+                // примерно равны объёму контекста ДО сжатия
+                int64 before = 0;
+                var tk = event_object_member (data, "tokens");
+                if (tk != null) {
+                    before = json_int64 (tk, "input") + json_int64 (tk, "reasoning");
+                    var cc = tk.get_member ("cache");
+                    if (cc != null && cc.get_node_type () == Json.NodeType.OBJECT) {
+                        before += json_int64 (cc.get_object (), "read");
+                    }
+                }
+                logger.info (LOG_DOMAIN, "Компакция: завершена (%s, sid=%s, контекста до: %lld токенов)".printf (
+                    compaction_reason (data), csid, before));
+                if (csid == "" || csid == current_session_id) {
+                    chat_model.add_note (_("🗜 Контекст сжат (%s). Размер окна теперь показан прикидкой и уточнится на следующем шаге модели.").printf (
+                        compaction_reason (data)));
+                    // после сжатия контекста стало меньше — пересчитываем
+                    fetch_context_stats.begin (csid != "" ? csid : current_session_id);
+                } else if (csid != "") {
+                    logger.info (LOG_DOMAIN, "Компакция завершилась в фоновой сессии (заметку отдаём при входе): %s".printf (csid));
+                    compacted_pending_note.add (csid);
+                }
+            }
+                break;
+            case "session.compaction.failed": {
+                var csid = event_session_id (data);
+                if (csid != "") {
+                    compacting.remove (csid);
+                }
+                logger.info (LOG_DOMAIN, "Компакция: ошибка (sid=%s)".printf (csid));
+                if (csid == "" || csid == current_session_id) {
+                    chat_model.add_note ("⚠ " + _("Компакция контекста не удалась"));
+                }
+            }
                 break;
             }
         });
@@ -310,9 +386,7 @@ public class Iide.OpenCodeService : GLib.Object {
             chat_model.attach_session (sid);
             persist_session ();
             adopt_project_hint ();
-            context_used = 0;
-            session_cost = 0;
-            context_stats_changed ();
+            reset_context_stats ();
         }
         chat_model.add_user_message (trimmed);
         set_state (OpenCodeState.BUSY);
@@ -343,11 +417,9 @@ public class Iide.OpenCodeService : GLib.Object {
         current_session_id = "";
         restored_pending = false;
         set_session_title ("");
-        context_used = 0;
-        session_cost = 0;
+        reset_context_stats ();
         chat_model.new_conversation ();
         persist_session ();
-        context_stats_changed ();
     }
 
     // Подгрузка истории восстановленной сессии — сразу после первого
@@ -424,19 +496,26 @@ public class Iide.OpenCodeService : GLib.Object {
             // что ждёт ответа пользователя (карточка permission или форма).
             // В такую сессию заходить как раз обязательно — иначе карточку
             // негде закрыть и сессия зависнет навсегда.
-            bool awaiting_input = false;
-            var pending_perms = yield client.list_permissions (sid);
-            if (!pending_perms.is_empty) {
-                awaiting_input = true;
-            } else {
-                var pending_forms = yield client.list_forms (sid);
-                awaiting_input = !pending_forms.is_empty;
+            // Второе исключение — идущая компакция: закрывать там нечего, но
+            // и смотреть её не запрещено, а запрещать вход было бы заметно
+            // (компакция на больших сессиях длится минутами).
+            bool allow_enter = compacting.contains (sid);
+            if (!allow_enter) {
+                bool awaiting_input = false;
+                var pending_perms = yield client.list_permissions (sid);
+                if (!pending_perms.is_empty) {
+                    awaiting_input = true;
+                } else {
+                    var pending_forms = yield client.list_forms (sid);
+                    awaiting_input = !pending_forms.is_empty;
+                }
+                allow_enter = awaiting_input;
             }
-            if (!awaiting_input) {
+            if (!allow_enter) {
                 chat_model.add_note (_("В этой сессии сейчас выполняется обмен — дождись его окончания"));
                 return false;
             }
-            logger.info (LOG_DOMAIN, "Переключение в сессию, ждущую ответа (незакрытые запросы): %s".printf (sid));
+            logger.info (LOG_DOMAIN, "Разрешён вход в занятую сессию: %s".printf (sid));
         }
         if (!yield ensure_running ()) {
             chat_model.add_note (_("Сервер OpenCode недоступен"));
@@ -456,6 +535,17 @@ public class Iide.OpenCodeService : GLib.Object {
         restore_pending_permissions (sid);
         restore_pending_forms (sid);
         fetch_current_title.begin (sid);
+        // статистика окна относится к просматриваемой сессии: иначе строка
+        // «Контекст» остаётся с цифрами прежней сессии до первого её события
+        fetch_context_stats.begin (sid);
+        // фоновые компакции: идущая — предупреждаем, завершённая — отдаём
+        // заметку, которую не смогли показать в момент события
+        if (compacting.contains (sid)) {
+            chat_model.add_note (_("🗜 В этой сессии сейчас сжимается контекст — историю можно смотреть, новый обмен начнётся после завершения"));
+        }
+        if (compacted_pending_note.remove (sid)) {
+            chat_model.add_note (_("🗜 В этой сессии сервер сжал контекст. Размер окна показан прикидкой, уточнится на следующем шаге модели"));
+        }
         // состояние отражает просматриваемую сессию: если выполнение открыто
         // для неё — BUSY, иначе CONNECTED (running_session_id может указывать
         // на фоновую сессию — в этом случае BUSY показывать не за что)
@@ -778,33 +868,86 @@ public class Iide.OpenCodeService : GLib.Object {
         if (esid != "" && esid != current_session_id) {
             return;
         }
-        var tokens = data.get_member ("tokens");
-        if (tokens == null || tokens.get_node_type () != Json.NodeType.OBJECT) {
+        var t = event_object_member (data, "tokens");
+        if (t == null) {
             return;
         }
-        var t = tokens.get_object ();
-        tok_input = json_int64 (t, "input");
-        tok_output = json_int64 (t, "output");
-        tok_reasoning = json_int64 (t, "reasoning");
+        int64 inp = json_int64 (t, "input");
+        int64 out = json_int64 (t, "output");
+        int64 reas = json_int64 (t, "reasoning");
         int64 cache_read = 0, cache_write = 0;
         var cache = t.get_member ("cache");
         if (cache != null && cache.get_node_type () == Json.NodeType.OBJECT) {
             cache_read = json_int64 (cache.get_object (), "read");
             cache_write = json_int64 (cache.get_object (), "write");
         }
-        tok_cache_read = cache_read;
-        // usage.updated кумулятивен для сессии — в окно идёт последний шаг
-        // (input+cache+reasoning), общий объём копится в session_tok_total
-        context_used = tok_input + cache_read + tok_reasoning;
-        session_tok_total += tok_input + cache_read + cache_write + tok_output + tok_reasoning;
+        // ВАЖНО: usage.updated — кумулятивные итог по сессии, причём событие
+        // прилетает несколько раз за обмен и с частичными значениями (проверено
+        // на живом стенде: 502 → 6015 → 6645 за один prompt+compact). Размером
+        // контекстного окна оно быть не может: окно меряется токенами последнего
+        // ШАГА модели (session.step.ended). Сюда идут только итоги сессии.
+        session_tok_total = inp + cache_read + cache_write + out + reas;
+        // cost тоже кумулятивный — принимаем монотонное максимум-присваивание
         if (data.has_member ("cost")) {
             var cn = data.get_member ("cost");
+            double c = 0.0;
             if (cn.get_value_type () == typeof (double)) {
-                session_cost += cn.get_value ().get_double ();
+                c = cn.get_value ().get_double ();
             } else if (cn.get_value_type () == typeof (int64)) {
-                session_cost += (double) cn.get_value ().get_int64 ();
+                c = (double) cn.get_value ().get_int64 ();
+            }
+            if (c > session_cost) {
+                session_cost = c;
             }
         }
+        logger.debug (LOG_DOMAIN, "Итог сессии: токенов %lld (sid=%s)".printf (
+            session_tok_total, esid));
+        context_stats_changed ();
+    }
+
+    // live-событие session.step.ended: {sessionID, assistantMessageID, finish,
+    // tokens{input,output,reasoning,cache{read,write}}, cost} — токены ровно
+    // одного шага модели, не накопительные. Именно вход последнего шага
+    // (input + кэш-чтение + рассуждение) занимает контекстное окно прямо сейчас.
+    private void update_window_from_step (Json.Object? data) {
+        var esid = event_session_id (data);
+        if (esid == "") {
+            return;
+        }
+        var t = event_object_member (data, "tokens");
+        if (t == null) {
+            return;
+        }
+        int64 inp = json_int64 (t, "input");
+        int64 reas = json_int64 (t, "reasoning");
+        int64 cache_read = 0;
+        var cache = t.get_member ("cache");
+        if (cache != null && cache.get_node_type () == Json.NodeType.OBJECT) {
+            cache_read = json_int64 (cache.get_object (), "read");
+        }
+        int64 window = inp + cache_read + reas;
+        live_window[esid] = window;
+        logger.debug (LOG_DOMAIN, "Шаг модели: окно %lld токенов (sid=%s)".printf (
+            window, esid));
+        if (esid != current_session_id) {
+            return;
+        }
+        tok_input = inp;
+        tok_output = json_int64 (t, "output");
+        tok_reasoning = reas;
+        tok_cache_read = cache_read;
+        context_used = window;
+        context_stats_changed ();
+    }
+
+    private void reset_context_stats () {
+        context_used = 0;
+        session_tok_total = 0;
+        session_cost = 0.0;
+        tok_input = 0;
+        tok_output = 0;
+        tok_reasoning = 0;
+        tok_cache_read = 0;
         context_stats_changed ();
     }
 
@@ -830,9 +973,25 @@ public class Iide.OpenCodeService : GLib.Object {
         // input + cache.read + reasoning
         var parts = yield client.list_messages (sid);
         OpenCodeHistoryPart last_step = null;
+        OpenCodeHistoryPart base_step = null, marker = null, after_marker = null;
         foreach (var p in parts) {
+            if (p.role == "compaction") {
+                marker = p;
+                after_marker = null; // компакций может быть несколько — считаем после последней
+                continue;
+            }
             if (p.tok_input > 0 || p.tok_cache_read > 0) {
+                int64 part_sum = p.tok_input + p.tok_cache_read;
+                // база = минимальный «вход+кэш» по сессии: это и есть неизменяемая
+                // часть промпта (система+инструменты) плюс самый короткий обмен;
+                // первый обмен для этого слишком ненадёжен (бывает надутым)
+                if (base_step == null || part_sum < base_step.tok_input + base_step.tok_cache_read) {
+                    base_step = p;
+                }
                 last_step = p;
+                if (marker != null) {
+                    after_marker = p;
+                }
             }
         }
         if (last_step != null) {
@@ -848,6 +1007,32 @@ public class Iide.OpenCodeService : GLib.Object {
             tok_reasoning = found.tok_reasoning;
             tok_cache_read = found.tok_cache_read;
             context_used = found.tok_input + found.tok_cache_read + found.tok_reasoning;
+        }
+        if (marker != null && after_marker == null) {
+            // в истории компакция «прикрывает» старые сообщения маркером, а
+            // сервер из контекста их больше не подаёт: реальное окно сейчас —
+            // база (системный промпт+инструменты, оценивается по самому
+            // короткому обмену сессии) плюс сводка. Это оценка, до первого
+            // реального шага после сжатия
+            int64 base_est = base_step != null ? base_step.tok_input + base_step.tok_cache_read : 0;
+            int64 est = base_est > 0 ? base_est + marker.tok_output
+                                     : marker.tok_input + marker.tok_cache_read;
+            if (last_step != null) {
+                int64 pre = last_step.tok_input + last_step.tok_cache_read +
+                            last_step.tok_reasoning;
+                if (est > pre) {
+                    est = pre; // сжатие никогда не увеличивает окно
+                }
+            }
+            context_used = est;
+            logger.debug (LOG_DOMAIN, "Окно после компакции: оценка ~%lld (база %lld, сводка %lld, sid=%s)".printf (
+                est, base_est, marker.tok_output, sid));
+        }
+        // живой замер последнего шага точнее исторической оценки: токены
+        // assistant-сообщения суммируются по всем его шагам и удваивают кэш
+        int64 live = live_window.has_key (sid) ? (live_window[sid] ?? -1) : -1;
+        if (live >= 0) {
+            context_used = live;
         }
         session_tok_total = found.tok_input + found.tok_output + found.tok_reasoning +
                             found.tok_cache_read + found.tok_cache_write;
@@ -889,6 +1074,34 @@ public class Iide.OpenCodeService : GLib.Object {
             logger.info (LOG_DOMAIN, "Контекст: использовано %lld, лимит %lld (%s/%s)".printf (
                 context_used, context_limit, found.model_provider, found.model_id));
             context_stats_changed ();
+        }
+    }
+
+    // объект-поле события (или null, если поля нет / он не объект)
+    private static Json.Object? event_object_member (Json.Object? ev, string key) {
+        if (ev == null || !ev.has_member (key)) {
+            return null;
+        }
+        var node = ev.get_member (key);
+        if (node == null || node.get_node_type () != Json.NodeType.OBJECT) {
+            return null;
+        }
+        return node.get_object ();
+    }
+
+    // причина компакции из события: auto — автоматически по переполнению,
+    // manual — вручную (slash-команда /compact или POST .../compact)
+    private static string compaction_reason (Json.Object? ev) {
+        var r = (ev != null && ev.has_member ("reason") &&
+                 ev.get_member ("reason").get_value_type () == typeof (string))
+            ? ev.get_string_member ("reason") : "";
+        switch (r) {
+        case "auto":
+            return "автоматически";
+        case "manual":
+            return "вручную";
+        default:
+            return r != "" ? r : "неизвестно";
         }
     }
 
