@@ -422,6 +422,33 @@ public class Iide.OpenCodeService : GLib.Object {
         persist_session ();
     }
 
+    // удаление сессии из попапа истории (DELETE → 204). Занятую сессию не
+    // удаляем: сначала прерывание, иначе обмен осиротеет посреди исполнения
+    public async void delete_session (string sid) {
+        if (sid == "") {
+            return;
+        }
+        if (running_session_id == sid) {
+            chat_model.add_note (_("Сессия выполняется — сначала прервите обмен, потом удаляйте"));
+            return;
+        }
+        if (!yield ensure_running ()) {
+            chat_model.add_note (_("Сервер OpenCode недоступен"));
+            return;
+        }
+        if (yield client.delete_session (sid)) {
+            logger.info (LOG_DOMAIN, "Сессия удалена: " + sid);
+            live_window.unset (sid);
+            compacting.remove (sid);
+            compacted_pending_note.remove (sid);
+            if (sid == current_session_id) {
+                new_conversation ();
+            }
+        } else {
+            chat_model.add_note ("⚠ " + _("Удаление сессии не удалось"));
+        }
+    }
+
     // Подгрузка истории восстановленной сессии — сразу после первого
     // успешного health-check. Если к этому моменту в чате уже есть содержимое
     // (пользователь успел отправить промпт) — историю не подтираем.
@@ -1125,7 +1152,18 @@ public class Iide.OpenCodeService : GLib.Object {
         var target = running_session_id != "" ? running_session_id : current_session_id;
         if (target != "") {
             logger.info (LOG_DOMAIN, "Прерывание сессии: " + target);
-            yield client.interrupt_session (target);
+            bool ok = yield client.interrupt_session (target);
+            // детерминированное закрытие BUSY: SSE-терминал (execution.interrupted)
+            // обычно приходит в ту же секунду, но по поведению сервера он не
+            // гарантирован — без этого шапка докручивает спиннер до следующего
+            // обмена. set_state идемпотентен — кто первый, того и валетка
+            if (ok && running_session_id == target) {
+                running_session_id = "";
+                if (_state == OpenCodeState.BUSY
+                    && (target == current_session_id)) {
+                    set_state (OpenCodeState.CONNECTED);
+                }
+            }
         }
     }
 

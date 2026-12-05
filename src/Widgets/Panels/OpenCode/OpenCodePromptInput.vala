@@ -11,7 +11,7 @@ public class Iide.OpenCodePromptInput : Gtk.Box {
 
     private Gtk.TextView text_view;
     private Gtk.Button send_button;
-    private Gtk.Button interrupt_button;
+    private bool busy_flag = false;
 
     private Gtk.Popover completion_popover;
     private Gtk.ListBox completion_list;
@@ -20,9 +20,8 @@ public class Iide.OpenCodePromptInput : Gtk.Box {
 
     public bool busy {
         set {
+            busy_flag = value;
             send_button.sensitive = !value;
-            interrupt_button.visible = value;
-            interrupt_button.sensitive = value;
         }
     }
 
@@ -52,6 +51,19 @@ public class Iide.OpenCodePromptInput : Gtk.Box {
         key_controller.propagation_phase = Gtk.PropagationPhase.BUBBLE;
         text_view.add_controller (key_controller);
         key_controller.key_pressed.connect ((keyval, keycode, state) => {
+            if (keyval == Gdk.Key.Escape) {
+                if (completion_popover.visible) {
+                    completion_popover.popdown ();
+                    return Gdk.EVENT_STOP;
+                }
+                if (busy_flag) {
+                    // Esc во время выполнения — прервать (тот же путь, что
+                    // клик по спиннеру в шапке, но без подтверждения)
+                    interrupt_requested ();
+                    return Gdk.EVENT_STOP;
+                }
+                return Gdk.EVENT_PROPAGATE;
+            }
             if (keyval == Gdk.Key.Return || keyval == Gdk.Key.KP_Enter) {
                 if (completion_popover.visible) {
                     // Enter при открытом списке — подставить первую подходящую
@@ -87,26 +99,20 @@ public class Iide.OpenCodePromptInput : Gtk.Box {
         completion_scroll.set_child (completion_list);
         completion_popover.set_child (completion_scroll);
 
-        send_button = new Gtk.Button.with_label (_("Отправить"));
+        // отправка — глифом в одной строке с полем (отдельной нижней строки
+        // с кнопками больше нет); прерывание: Esc или спиннер в шапке панели
+        send_button = new Gtk.Button.from_icon_name ("mail-send-symbolic");
+        send_button.add_css_class ("flat");
         send_button.add_css_class ("suggested-action");
+        send_button.tooltip_text = _("Отправить");
+        send_button.valign = Gtk.Align.CENTER;
         send_button.clicked.connect (() => try_send ());
 
-        interrupt_button = new Gtk.Button.from_icon_name ("media-playback-stop-symbolic");
-        interrupt_button.add_css_class ("flat");
-        interrupt_button.visible = false;
-        interrupt_button.sensitive = false;
-        interrupt_button.clicked.connect (() => interrupt_requested ());
-
-        var spacer = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 0);
-        spacer.hexpand = true;
-
-        var actions = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 6);
-        actions.append (interrupt_button);
-        actions.append (spacer);
-        actions.append (send_button);
-
-        append (scrolled);
-        append (actions);
+        scrolled.add_css_class ("frame");
+        var input_row = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 4);
+        input_row.append (scrolled);
+        input_row.append (send_button);
+        append (input_row);
     }
 
     public void set_command_source (Gee.ArrayList<OpenCodeCommandInfo> source) {

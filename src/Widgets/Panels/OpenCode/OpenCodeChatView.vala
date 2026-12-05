@@ -24,6 +24,10 @@ public class Iide.OpenCodeChatView : Gtk.Box {
     private Gtk.ScrolledWindow scroller;
     private Gee.HashMap<unowned Gtk.ListItem, ChatSlotCtx> slots;
     private bool follow_bottom = true;
+    // принудительная прокрутка в конец (смена сессии/открытие проекта):
+    // pending + счётчик попыток для таймера force_bottom
+    private bool force_bottom_pending = false;
+    private int force_tries = 0;
 
     public OpenCodeChatView (OpenCodeChatModel model) {
         this.model = model;
@@ -46,14 +50,24 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         });
         model.stream_refreshed.connect (scroll_to_bottom_if_near);
 
+        // смена сессии: список заменён целиком — независимо от того, куда
+        // смотрели в прошлой сессии, показываем конец истории
+        model.history_replaced.connect (force_bottom);
+
         // пользователь ушёл от нижнего края — перестаём мешать чтению
         scroller.vadjustment.value_changed.connect (() => {
             var adj = scroller.vadjustment;
             follow_bottom = adj.upper - adj.value - adj.page_size < 60;
+            if (!follow_bottom) {
+                force_bottom_pending = false;
+            }
         });
 
         if (model.items.n_items > 0) {
-            scroll_to_bottom_if_near ();
+            // начальное состояние при открытии проекта: прокрутить в конец.
+            // Одиночный Idle не годится — вьюха ещё не разложена (adj=0),
+            // нужны короткие повторные попытки до реальных размеров
+            force_bottom ();
         }
     }
 
@@ -119,6 +133,7 @@ public class Iide.OpenCodeChatView : Gtk.Box {
     private Gtk.Widget build_row (GLib.Object it) {
         var user_item = it as ChatUserItem;
         var text_item = it as ChatTextItem;
+        var reasoning_item = it as ChatReasoningItem;
         var tool_item = it as ChatToolItem;
         var perm_item = it as ChatPermissionItem;
         var form_item = it as ChatFormItem;
@@ -127,13 +142,12 @@ public class Iide.OpenCodeChatView : Gtk.Box {
 
         if (user_item != null) {
             return make_bubble (user_item.text, "chat-user-bubble", Gtk.Align.END);
+        } else if (reasoning_item != null) {
+            return make_thinking_row (reasoning_item);
         } else if (text_item != null) {
             // пустой айтем до первого дельта — с многоточием, чтобы строка
-            // была видна сразу при session.text/reasoning.started
+            // была видна сразу при session.text.started
             var text = text_item.text == "" ? "…" : text_item.text;
-            if (text_item.is_reasoning) {
-                return make_bubble (text, "chat-reasoning-bubble", Gtk.Align.START);
-            }
             return make_md_bubble (text);
         } else if (tool_item != null) {
             return make_tool_row (tool_item);
@@ -156,6 +170,50 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         label.add_css_class ("dim-label");
         label.xalign = 0;
         return label;
+    }
+
+    // Thinking-карточка в стиле TUI opencode: сворачиваемый expander,
+    // заголовок Thinking… (пока идёт, раскрыт) / Thought for Ns (свёрнут)
+    private Gtk.Widget make_thinking_row (ChatReasoningItem it) {
+        var head = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 6);
+        if (it.running) {
+            var sp = new Gtk.Spinner ();
+            sp.spinning = true;
+            head.append (sp);
+            var live = new Gtk.Label (_("Thinking…"));
+            live.add_css_class ("dim-label");
+            head.append (live);
+        } else if (it.duration_ms > 0) {
+            var done = new Gtk.Label (("Thought %.1fs").printf (it.duration_ms / 1000.0));
+            done.add_css_class ("dim-label");
+            head.append (done);
+        } else {
+            var done = new Gtk.Label ("Thought");
+            done.add_css_class ("dim-label");
+            head.append (done);
+        }
+
+        var body = new Gtk.Label (it.text == "" ? "…" : it.text);
+        body.wrap = true;
+        body.wrap_mode = Pango.WrapMode.WORD_CHAR;
+        body.selectable = true;
+        body.xalign = 0;
+        body.yalign = 0;
+        body.max_width_chars = 100;
+        body.margin_top = 4;
+        body.add_css_class ("chat-reasoning-text");
+
+        var expander = new Gtk.Expander (null); // в vapi 0.56 конструктор с обязательным label
+        unowned Gtk.Box head_ref = head;
+        expander.set_label_widget (head_ref);
+        expander.set_child (body);
+        expander.expanded = it.running;   // во время размышления открыто, после — цитата
+        expander.add_css_class ("chat-thinking");
+
+        var wrap = new Gtk.Box (Gtk.Orientation.VERTICAL, 0);
+        wrap.halign = Gtk.Align.START;
+        wrap.append (expander);
+        return wrap;
     }
 
     // -------------------------------------------------------------------
@@ -524,6 +582,36 @@ public class Iide.OpenCodeChatView : Gtk.Box {
                 adj.set_value (adj.upper - adj.page_size);
             }
             return Source.REMOVE;
+        });
+    }
+
+    // Принудительный показ конца истории: при смене сессии (history_replaced)
+    // и при начальной сборке вьюхи (открытие проекта). Раскладка асинхронная:
+    // сразу после построения adjustment ещё нулевой, поэтому короткие повторы
+    // каждые 120мс, пока page_size не станет реальным (или пока пользователь
+    // не уйдёт от низа / не истечёт разумный запас попыток)
+    private void force_bottom () {
+        force_bottom_pending = true;
+        follow_bottom = true;
+        force_tries = 0;
+        GLib.Timeout.add (120, () => {
+            if (!force_bottom_pending) {
+                return Source.REMOVE;
+            }
+            force_tries++;
+            var adj = scroller.vadjustment;
+            if (adj.page_size > 0) {
+                if (adj.upper > adj.page_size) {
+                    adj.set_value (adj.upper - adj.page_size);
+                }
+                force_bottom_pending = false;
+                return Source.REMOVE;
+            }
+            if (force_tries >= 40) {
+                force_bottom_pending = false;
+                return Source.REMOVE;
+            }
+            return Source.CONTINUE;
         });
     }
 }

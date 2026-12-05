@@ -93,6 +93,8 @@ public class Iide.OpenCodeHistoryPart : GLib.Object {
     public string output_text { get; set; default = ""; } // для tool: результат (state.content[])
     public string details { get; set; default = ""; } // сырой JSON part у tool
     public int64 time_created { get; set; default = 0; }
+    public int64 time_start { get; set; default = 0; }   // для reasoning-частей:
+    public int64 time_end { get; set; default = 0; }     // длительность размышлений
     public int seq { get; set; default = 0; }         // исходный порядок при тайт-стивах
 }
 
@@ -449,6 +451,12 @@ public class Iide.OpenCodeClient : GLib.Object {
 
     // --- контекст: POST compact, undo через revert stage+commit ---
 
+    // удаление сессии (DELETE /api/session/{sid} → 204, проверено curl)
+    public async bool delete_session (string session_id) {
+        var root = yield request_json ("DELETE", "/api/session/" + session_id, null);
+        return root != null;
+    }
+
     public async bool compact_session (string session_id) {
         var root = yield request_json ("POST", "/api/session/" + session_id + "/compact", "{}");
         return root != null;
@@ -721,6 +729,19 @@ public class Iide.OpenCodeClient : GLib.Object {
                             hp.role = "assistant";
                             hp.is_reasoning = true;
                             hp.text = string_member (po, "text") ?? "";
+                            // у reasoning-части есть time — по нему считаем
+                            // «Thought for Ns» при replay (ключи lenient)
+                            var rt = object_member (po, "time");
+                            if (rt != null) {
+                                hp.time_start = int64_member (rt, "start");
+                                if (hp.time_start == 0) {
+                                    hp.time_start = int64_member (rt, "created");
+                                }
+                                hp.time_end = int64_member (rt, "end");
+                                if (hp.time_end == 0) {
+                                    hp.time_end = int64_member (rt, "completed");
+                                }
+                            }
                             parts.add (hp);
                             break;
                         default:

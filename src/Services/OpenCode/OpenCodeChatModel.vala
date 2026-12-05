@@ -21,10 +21,22 @@ public class Iide.ChatUserItem : Iide.ChatItemBase {
     public ChatUserItem (string text) { this.text = text; }
 }
 
-// Текст ассистента или рассуждения — стримится дельтами
+// Текст ассистента — стримится дельтами
 public class Iide.ChatTextItem : ChatItemBase {
     public string text { get; set; default = ""; }
-    public bool is_reasoning { get; set; default = false; }
+
+    public void append_delta (string delta) {
+        text += delta;
+        content_changed ();
+    }
+}
+
+// Размышления модели — карточка в стиле TUI opencode: сворачиваемая,
+// заголовок Thinking… (идёт) / Thought for Ns (завершена, по умолчанию цитата)
+public class Iide.ChatReasoningItem : ChatItemBase {
+    public string text { get; set; default = ""; }
+    public bool running { get; set; default = true; }
+    public int64 duration_ms { get; set; default = 0; }
 
     public void append_delta (string delta) {
         text += delta;
@@ -291,12 +303,17 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     // (GtkListView на items_changed по позиции bind не перевыпускает — отказались)
     public signal void stream_refreshed ();
 
+    // список заменён целиком (смена сессии/replay, «новая сессия») — вьюха
+    // принудительно прокручивает в конец и включает follow_bottom
+    public signal void history_replaced ();
+
     private weak WindowSession session;
     private weak LoggerService logger;
 
     private string session_id = "";
     private weak ChatTextItem? current_text = null;
-    private weak ChatTextItem? current_reasoning = null;
+    private weak ChatReasoningItem? current_reasoning = null;
+    private int64 reasoning_started_us = 0;
     private weak ChatStatusItem? current_status = null;
     private weak ChatUsageItem? current_usage = null;
 
@@ -353,14 +370,24 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                     why != "" ? " (" + why + ")" : "", p.tok_input + p.tok_cache_read));
                 break;
             default:
+                if (p.is_reasoning) {
+                    var r = new ChatReasoningItem ();
+                    r.running = false;
+                    r.text = p.text;
+                    if (p.time_end > p.time_start) {
+                        r.duration_ms = p.time_end - p.time_start;
+                    }
+                    add_item (r);
+                    break;
+                }
                 var item = new ChatTextItem ();
-                item.is_reasoning = p.is_reasoning;
                 item.text = p.text;
                 add_item (item);
                 break;
             }
         }
         logger.info (LOG_DOMAIN, "История подгружена: частей %d, сессия %s".printf (parts.size, session_id));
+        history_replaced ();
     }
 
     public void add_note (string text) {
@@ -385,6 +412,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
 
         switch (type) {
         case "session.execution.started":
+            close_open_items ();
             current_text = null;
             current_reasoning = null;
             current_usage = null;
@@ -393,12 +421,15 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             add_item (status);
             break;
         case "session.execution.succeeded":
+            close_open_items ();
             finish_status (_("Готово"));
             break;
         case "session.execution.failed":
+            close_open_items ();
             finish_status (_("Ошибка"));
             break;
         case "session.execution.interrupted":
+            close_open_items ();
             finish_status (_("Прервано"));
             break;
         case "session.text.started":
@@ -413,16 +444,25 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             current_text = null;
             break;
         case "session.reasoning.started":
-            var reasoning = new ChatTextItem ();
-            reasoning.is_reasoning = true;
+            var reasoning = new ChatReasoningItem ();
             current_reasoning = reasoning;
+            reasoning_started_us = GLib.get_monotonic_time ();
             add_item (reasoning);
             break;
         case "session.reasoning.delta":
-            append_delta (ref current_reasoning, data, true);
+            append_reasoning_delta (data);
             break;
         case "session.reasoning.ended":
+            if (current_reasoning != null) {
+                current_reasoning.running = false;
+                if (reasoning_started_us > 0) {
+                    current_reasoning.duration_ms =
+                        (GLib.get_monotonic_time () - reasoning_started_us) / 1000;
+                }
+                current_reasoning.content_changed ();
+            }
             current_reasoning = null;
+            reasoning_started_us = 0;
             break;
         case "session.tool.input.started":
         case "session.tool.called":
@@ -527,6 +567,34 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 status.update_label (label);
             }
         }
+    }
+
+    // терминал исполнения (старт/финиш/прерывание): если reasoning.ended
+    // не пришёл (обрыв посреди размышления), сворачиваем незакрытую
+    // Thinking-карточку — иначе спиннер «Thinking…» крутится вечно
+    private void close_open_items () {
+        if (current_reasoning != null && current_reasoning.running) {
+            current_reasoning.running = false;
+            if (reasoning_started_us > 0) {
+                current_reasoning.duration_ms =
+                    (GLib.get_monotonic_time () - reasoning_started_us) / 1000;
+            }
+            current_reasoning.content_changed ();
+        }
+    }
+
+    // дельта размышлений — в текущую Thinking-карточку (создаёт, если потеряли started)
+    private void append_reasoning_delta (Json.Object? data) {
+        var delta = str_member (data, { "text", "delta", "content" });
+        if (delta == null) {
+            return;
+        }
+        if (current_reasoning == null) {
+            var r = new ChatReasoningItem ();
+            current_reasoning = r;
+            add_item (r);
+        }
+        current_reasoning.append_delta (delta);
     }
 
     private void append_delta (ref weak ChatTextItem? target, Json.Object? data, bool create_if_missing) {

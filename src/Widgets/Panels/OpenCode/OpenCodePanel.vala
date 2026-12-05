@@ -8,7 +8,10 @@
 extern void add_provider_to_display_for_opencode (Gdk.Display display, Gtk.StyleProvider provider, uint priority);
 
 public class Iide.OpenCodePanel : BasePanel {
-    private Gtk.Label status_label;
+    private weak LoggerService oc_logger;   // DEBUG-строки перерисовки шапки
+    private Gtk.Button state_button;
+    private Gtk.Spinner state_spinner;
+    private Gtk.Image state_image;
     private Gtk.Label session_title_label;
     private Gtk.Button server_button;
     private Gtk.MenuButton agent_button;
@@ -32,6 +35,7 @@ public class Iide.OpenCodePanel : BasePanel {
         history_row_sids = new Gee.HashMap<Gtk.ListBoxRow, string> ();
 
         service = session.opencode_service;
+        oc_logger = session.logger_service;
 
         var root = new Gtk.Box (Gtk.Orientation.VERTICAL, 6);
         root.set_margin_start (6);
@@ -40,22 +44,37 @@ public class Iide.OpenCodePanel : BasePanel {
         root.set_margin_bottom (6);
         root.add_css_class ("opencode-panel");
 
-        // --- шапка: статус сервера + управление ---
+        // --- шапка: индикатор состояния + название сессии + управление ---
         var header = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 6);
 
-        status_label = new Gtk.Label (_("OpenCode: остановлен"));
-        status_label.add_css_class ("dim-label");
+        // индикатор состояния вместо текстовой строки «OpenCode: подключён»:
+        // спиннер во время выполнения (клик — прервать с подтверждением),
+        // галочка в готовности, warning когда ждём ответ пользователя,
+        // крест при ошибке. SpinnerButton в vapi Vala 0.56 отсутствует —
+        // collected: Spinner+Image в обычной плоской кнопке
+        state_button = new Gtk.Button ();
+        state_button.add_css_class ("flat");
+        state_button.add_css_class ("state-indicator");
+        state_button.valign = Gtk.Align.CENTER;
+        var state_box = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 0);
+        state_spinner = new Gtk.Spinner ();
+        state_image = new Gtk.Image ();
+        state_box.append (state_spinner);
+        state_box.append (state_image);
+        state_button.child = state_box;
+        state_button.clicked.connect (confirm_interrupt);
 
-        // название текущей сессии (генерируется сервером) — в шапке, чтобы
-        // было видно, с каким диалогом работаешь
+        // название текущей сессии (генерируется сервером) — акцентировано,
+        // цвет названия отражает состояние сессии
         session_title_label = new Gtk.Label ("");
+        session_title_label.add_css_class ("session-title");
         session_title_label.ellipsize = Pango.EllipsizeMode.END;
-        session_title_label.add_css_class ("dim-label");
         session_title_label.hexpand = true;
-        session_title_label.visible = false;
-        status_label.ellipsize = Pango.EllipsizeMode.END;
-        status_label.hexpand = true;
-        status_label.xalign = 0;
+        session_title_label.xalign = 0;
+        // placeholder вместо скрытия: без активной сессии label не схлопывается
+        // в ноль, и кнопки шапки не съезжают влево (удаление/новая сессия)
+        session_title_label.label = _("новый диалог");
+        session_title_label.add_css_class ("dim-label");
 
         server_button = new Gtk.Button.with_label (_("Запустить"));
         server_button.clicked.connect (() => {
@@ -122,8 +141,8 @@ public class Iide.OpenCodePanel : BasePanel {
         });
         history_row_sids.clear ();
 
-        header.append (status_label);
-        header.append (session_title_label);
+        header.prepend (state_button);
+        header.prepend (session_title_label);
         header.append (agent_button);
         header.append (server_button);
         header.append (session_button);
@@ -145,15 +164,23 @@ public class Iide.OpenCodePanel : BasePanel {
         context_box.append (context_label);
         context_box.visible = false;
 
-        // название сессии в шапке
+        // название сессии в шапке (пустая строка — placeholder, чтобы вёрстка
+        // шапки не прыгала при удалении активной сессии)
         service.session_title_changed.connect ((title) => {
-            session_title_label.label = title;
-            session_title_label.visible = title != "";
-            session_title_label.tooltip_text = service.current_session_id;
+            if (title == "") {
+                session_title_label.label = _("новый диалог");
+                session_title_label.add_css_class ("dim-label");
+                session_title_label.tooltip_text = "";
+            } else {
+                session_title_label.label = title;
+                session_title_label.remove_css_class ("dim-label");
+                session_title_label.tooltip_text = service.current_session_id;
+            }
         });
         if (service.current_session_title != "") {
             session_title_label.label = service.current_session_title;
-            session_title_label.visible = true;
+            session_title_label.remove_css_class ("dim-label");
+            session_title_label.tooltip_text = service.current_session_id;
         }
 
         // --- чат и поле ввода ---
@@ -190,8 +217,9 @@ public class Iide.OpenCodePanel : BasePanel {
 
         root.append (header);
         root.append (chat_view);
-        root.append (context_box);
         root.append (prompt_input);
+        // строка статистики контекстного окна — в самый низ панели
+        root.append (context_box);
 
         child = root;
 
@@ -330,6 +358,17 @@ public class Iide.OpenCodePanel : BasePanel {
 
             box.append (title);
             box.append (when);
+
+            // удаление сессии прямо из попапа (с подтверждением)
+            string sid_c = s.sid;
+            string title_c = title_text;
+            var del = new Gtk.Button.from_icon_name ("user-trash-symbolic");
+            del.add_css_class ("flat");
+            del.valign = Gtk.Align.CENTER;
+            del.tooltip_text = _("Удалить сессию");
+            del.clicked.connect (() => { confirm_session_delete (sid_c, title_c); });
+            box.append (del);
+
             row.child = box;
             list.append (row);
             history_row_sids.set (row, s.sid);
@@ -452,43 +491,140 @@ public class Iide.OpenCodePanel : BasePanel {
     // -------------------------------------------------------------------
 
     private void update_state (OpenCodeState state) {
+        // наблюдаемость для диагностики «шапка не обновилась»: видно, что
+        // обработчик панели отработал именно в момент перехода
+        oc_logger.debug ("OPENCODE", "Шапка: перерисовка состояния (%s, ждёт ответ: %s)".printf(
+            state_label (state), service.awaiting_user ? "да" : "нет"));
+        // классы состояния сбрасываем и навешиваем заново по состоянию
+        session_title_label.remove_css_class ("ocst-busy");
+        session_title_label.remove_css_class ("ocst-wait");
+        session_title_label.remove_css_class ("ocst-err");
+        state_button.remove_css_class ("ocst-wait");
+        state_button.remove_css_class ("ocst-err");
+
         switch (state) {
         case OpenCodeState.OFF:
-            status_label.label = _("OpenCode: остановлен");
             server_button.label = _("Запустить");
             server_button.sensitive = true;
+            set_state_indicator (false, "network-offline-symbolic");
+            state_button.sensitive = false;
+            state_button.tooltip_text = _("Сервер OpenCode остановлен");
             break;
         case OpenCodeState.STARTING:
-            status_label.label = _("OpenCode: запуск…");
             server_button.label = _("Остановить");
             server_button.sensitive = true;
+            set_state_indicator (true, null);
+            state_button.sensitive = false;
+            state_button.tooltip_text = _("Запуск сервера…");
             break;
         case OpenCodeState.CONNECTED:
-            status_label.label = _("OpenCode: подключён");
             server_button.label = _("Остановить");
             server_button.sensitive = true;
+            state_button.sensitive = false;
+            if (service.awaiting_user) {
+                // вопрос от модели (form) или незакрытое разрешение — сигнал
+                // заметный, иначе карточка может уехать за край экрана
+                set_state_indicator (false, "dialog-warning-symbolic");
+                state_button.add_css_class ("ocst-wait");
+                state_button.tooltip_text = _("⌛ Ждёт твой ответ: вопрос модели или разрешение");
+                session_title_label.add_css_class ("ocst-wait");
+            } else {
+                set_state_indicator (false, "object-select-symbolic");
+                state_button.tooltip_text = _("Готово");
+            }
             break;
         case OpenCodeState.BUSY:
-            status_label.label = _("OpenCode: выполняется…");
             server_button.label = _("Остановить");
             server_button.sensitive = false;
+            set_state_indicator (true, null);
+            state_button.sensitive = true;
+            state_button.tooltip_text = _("Выполняется… Клик — прервать");
+            session_title_label.add_css_class ("ocst-busy");
             break;
         case OpenCodeState.FAILED:
-            status_label.label = _("OpenCode: ошибка");
             server_button.label = _("Повторить запуск");
             server_button.sensitive = true;
+            set_state_indicator (false, "dialog-error-symbolic");
+            state_button.add_css_class ("ocst-err");
+            state_button.sensitive = false;
+            state_button.tooltip_text = _("Сервер OpenCode недоступен");
+            session_title_label.add_css_class ("ocst-err");
             break;
         }
         prompt_input.busy = (state == OpenCodeState.BUSY);
+    }
 
-        // если сервер ждёт ответа (вопрос question / разрешение) — заметно
-        // прямо в статусе, иначе карточка опроса может уехать за край экрана
-        if (service.awaiting_user && state == OpenCodeState.BUSY) {
-            status_label.label = status_label.label + " · " + _("⌛ ждёт твой ответ");
-            status_label.add_css_class ("chat-awaiting");
+    // переключение вида индикатора: спиннер (что-то выполняется) либо иконка
+    private void set_state_indicator (bool spinning, string? icon) {
+        state_spinner.spinning = spinning;
+        state_spinner.visible = spinning;
+        if (icon != null && icon != "") {
+            state_image.icon_name = icon;
+            state_image.visible = true;
         } else {
-            status_label.remove_css_class ("chat-awaiting");
+            state_image.visible = false;
         }
+    }
+
+    // человекочитаемое имя состояния для DEBUG-строк шапки
+    private static string state_label (OpenCodeState state) {
+        switch (state) {
+        case OpenCodeState.OFF:
+            return "выключен";
+        case OpenCodeState.STARTING:
+            return "запуск";
+        case OpenCodeState.CONNECTED:
+            return "подключён";
+        case OpenCodeState.BUSY:
+            return "выполняется";
+        default:
+            return "ошибка";
+        }
+    }
+
+    // клик по спиннеру во время выполнения — прерывание с подтверждением
+    private void confirm_interrupt () {
+        if (service.state != OpenCodeState.BUSY) {
+            return;
+        }
+        var win = get_root () as Gtk.Window;
+        var what = service.current_session_title != ""
+            ? service.current_session_title : service.current_session_id;
+        var dialog = new Adw.MessageDialog (
+            win, _("Прервать выполнение?"),
+            _("Обмен с моделью в сессии «%s» будет остановлен, ответ не досчитается.").printf (what));
+        dialog.add_response ("cancel", _("Отмена"));
+        dialog.add_response ("stop", _("Прервать"));
+        dialog.set_response_appearance ("stop", Adw.ResponseAppearance.DESTRUCTIVE);
+        dialog.default_response = "cancel";
+        dialog.close_response = "cancel";
+        dialog.response.connect ((response) => {
+            if (response == "stop") {
+                service.interrupt_current.begin ();
+            }
+            dialog.destroy ();
+        });
+        dialog.present ();
+    }
+
+    // удаление сессии из попапа — тоже с подтверждением (историю не вернуть)
+    private void confirm_session_delete (string sid, string title) {
+        var win = get_root () as Gtk.Window;
+        var dialog = new Adw.MessageDialog (
+            win, _("Удалить сессию?"),
+            _("Сессия «%s» и вся её история будут удалены безвозвратно.").printf (title));
+        dialog.add_response ("cancel", _("Отмена"));
+        dialog.add_response ("delete", _("Удалить"));
+        dialog.set_response_appearance ("delete", Adw.ResponseAppearance.DESTRUCTIVE);
+        dialog.default_response = "cancel";
+        dialog.close_response = "cancel";
+        dialog.response.connect ((response) => {
+            if (response == "delete") {
+                service.delete_session.begin (sid, () => { populate_history.begin (); });
+            }
+            dialog.destroy ();
+        });
+        dialog.present ();
     }
 
     private static void install_css () {
@@ -513,11 +649,6 @@ public class Iide.OpenCodePanel : BasePanel {
                 background-color: alpha(@card_bg_color, 0.6);
                 border: 1px solid alpha(@card_bg_color, 0.9);
             }
-            .opencode-panel .chat-reasoning-bubble {
-                background-color: alpha(@card_bg_color, 0.3);
-                color: alpha(@window_fg_color, 0.65);
-                font-style: italic;
-            }
             .opencode-panel .chat-tool-details {
                 font-size: 0.85em;
             }
@@ -532,9 +663,36 @@ public class Iide.OpenCodePanel : BasePanel {
             .opencode-panel .chat-form {
                 border: 1px solid alpha(@accent_color, 0.55);
             }
-            .opencode-panel label.chat-awaiting {
-                color: @warning_color;
+            /* Thinking-карточка: заголовок приглушён, тело — курсивом */
+            .opencode-panel .chat-thinking > button > label {
+                color: alpha(@window_fg_color, 0.7);
+            }
+            .opencode-panel label.chat-reasoning-text {
+                color: alpha(@window_fg_color, 0.65);
+                font-style: italic;
+                font-size: 0.92em;
+            }
+            /* шапка: название сессии акцентировано, цвет — по состоянию */
+            .opencode-panel label.session-title {
                 font-weight: bold;
+            }
+            .opencode-panel label.ocst-busy {
+                color: @accent_color;
+            }
+            .opencode-panel label.ocst-wait {
+                color: @warning_color;
+            }
+            .opencode-panel label.ocst-err {
+                color: @error_color;
+            }
+            .opencode-panel button.state-indicator.ocst-wait image {
+                color: @warning_color;
+            }
+            .opencode-panel button.state-indicator.ocst-err image {
+                color: @error_color;
+            }
+            .opencode-panel button.state-indicator spinner {
+                color: @accent_color;
             }
             .opencode-panel .chat-md-code {
                 font-family: monospace;
