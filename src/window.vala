@@ -458,6 +458,8 @@ public class Iide.Window : Panel.DocumentWorkspace {
 
         // Закрываем LSP-серверы, но не ждём — окно уже закрывается
         session.project_manager.shutdown_all_running_lsp_servers_async.begin ();
+        // Останавливаем управляемый opencode serve (если запускался)
+        session.opencode_service.shutdown ();
 
         // Даём GC время завершить операции, затем уничтожаем окно
         Timeout.add (200, () => {
@@ -567,6 +569,7 @@ public class Iide.Window : Panel.DocumentWorkspace {
             new DapConsolePanel (this.session),
             new DapVariablesPanel (this.session),
             new DapCallStackPanel (this.session),
+            new OpenCodePanel (this.session),
         };
     }
 
@@ -574,6 +577,57 @@ public class Iide.Window : Panel.DocumentWorkspace {
         foreach (var panel in panel_widgets) {
             panel.initial_add (this);
         }
+    }
+
+    // Показ панели OpenCode: при необходимости возвращаем её в док (если была
+    // закрыта), раскрываем её область, вытаскиваем на передний план во фрейме
+    // и фокусируем поле промпта
+    public void reveal_opencode_panel () {
+        Iide.BasePanel? target = null;
+        foreach (var panel in panel_widgets) {
+            if (panel is OpenCodePanel) {
+                target = panel;
+                break;
+            }
+        }
+        if (target == null) {
+            return;
+        }
+
+        var frame = find_panel_frame (target);
+        if (frame == null) {
+            // нет ни на одном фрейме — добавляем по начальной позиции (область END)
+            target.initial_add (this);
+            frame = find_panel_frame (target);
+        }
+        if (frame == null) {
+            return;
+        }
+
+        dock.set_reveal_area (frame.get_position ().area, true);
+        frame.set_visible (true);
+        frame.set_visible_child (target);
+
+        var oc = target as OpenCodePanel;
+        if (oc != null) {
+            Idle.add (() => {
+                oc.focus_prompt ();
+                return Source.REMOVE;
+            });
+        }
+    }
+
+    private Panel.Frame? find_panel_frame (Iide.BasePanel panel) {
+        Panel.Frame? found = null;
+        dock.foreach_frame ((frame) => {
+            for (uint n = 0; n < frame.get_n_pages (); n++) {
+                if (frame.get_page (n) == panel) {
+                    found = frame;
+                    return;
+                }
+            }
+        });
+        return found;
     }
 
     private void restore_panels_layout () {

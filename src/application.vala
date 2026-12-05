@@ -72,6 +72,8 @@ public class Iide.Application : Adw.Application {
         action_manager.register_action (this, new LspCodeActionsAction ());
         action_manager.register_action (this, new RenameSymbolAction ());
         action_manager.register_action (this, new ToggleOverwriteAction ());
+        action_manager.register_action (this, new ShowOpenCodePanelAction ());
+        action_manager.register_action (this, new OpenCodeNewChatAction ());
         // Мёртвый SimpleAction toggle-overwrite отсюда удалён: его группа
         // (simple_action_group) никуда не вставлялась, а акселератор на Insert
         // на уровне приложения перехватывал бы клавишу в VTE/диалогах.
@@ -902,5 +904,50 @@ private class Iide.RenameSymbolAction : Iide.AppAction {
                 source_view.show_rename_dialog ();
             }
         }
+    }
+}
+
+private class Iide.ShowOpenCodePanelAction : Iide.AppAction {
+    public override string id { get { return "show-opencode-panel"; } }
+    public override string name { get { return _("Show OpenCode Panel"); } }
+    public override string? description { get { return _("Show the OpenCode AI chat panel"); } }
+    public override string? icon_name { get { return "chat-message-new-symbolic"; } }
+    public override string? category { get { return "OpenCode"; } }
+    // Без горячей клавиши по умолчанию — назначается на странице Shortcuts
+    public override string? default_shortcut { get { return null; } }
+
+    public override bool can_execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        return app ? .active_window is Iide.Window;
+    }
+
+    public override void execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        var win = app ? .active_window as Iide.Window;
+        win?.reveal_opencode_panel ();
+    }
+}
+
+private class Iide.OpenCodeNewChatAction : Iide.AppAction {
+    public override string id { get { return "opencode-new-chat"; } }
+    public override string name { get { return _("OpenCode: New Chat"); } }
+    public override string? description { get { return _("Start a new OpenCode conversation"); } }
+    public override string? icon_name { get { return "document-new-symbolic"; } }
+    public override string? category { get { return "OpenCode"; } }
+    public override string? default_shortcut { get { return null; } }
+
+    public override bool can_execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        return app ? .active_window is Iide.Window;
+    }
+
+    public override void execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        var win = app ? .active_window as Iide.Window;
+        if (win == null) {
+            return;
+        }
+        win.session.opencode_service.new_conversation ();
+        win.reveal_opencode_panel ();
     }
 }

@@ -389,6 +389,33 @@ public class Iide.SettingsService : Object {
         }
     }
 
+    public bool opencode_enabled {
+        get {
+            return settings.get_boolean ("opencode-enabled");
+        }
+        set {
+            settings.set_boolean ("opencode-enabled", value);
+        }
+    }
+
+    public bool opencode_auto_start {
+        get {
+            return settings.get_boolean ("opencode-auto-start");
+        }
+        set {
+            settings.set_boolean ("opencode-auto-start", value);
+        }
+    }
+
+    public string opencode_binary_path {
+        owned get {
+            return settings.get_string ("opencode-binary-path");
+        }
+        set {
+            settings.set_string ("opencode-binary-path", value);
+        }
+    }
+
     public void add_recent_project (string path) {
         var projects = new List<string> ();
         projects.prepend (path);

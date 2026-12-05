@@ -1,0 +1,203 @@
+/*
+ * Фасад интеграции OpenCode для окна (проекта):
+ * сервер процесса, HTTP-клиент, событийный SSE-поток и модель чата.
+ * Панель общается только с этим сервисом.
+ */
+
+public enum Iide.OpenCodeState {
+    OFF,        // сервер не запущен
+    STARTING,   // запуск / health-check в процессе
+    CONNECTED,  // API доступен, можно слать промпты
+    BUSY,       // идёт выполнение сессии
+    FAILED      // бинарник не найден или health-check не прошёл
+}
+
+public class Iide.OpenCodeService : GLib.Object {
+    private const string LOG_DOMAIN = "OPENCODE";
+    private const int START_TIMEOUT_MS = 20000;
+
+    private weak WindowSession session;
+    private weak LoggerService logger;
+
+    public OpenCodeServer server { get; private set; }
+    public OpenCodeClient client { get; private set; }
+    public OpenCodeEventStream event_stream { get; private set; }
+    public OpenCodeChatModel chat_model { get; private set; }
+
+    public string current_session_id { get; private set; default = ""; }
+
+    private OpenCodeState _state = OpenCodeState.OFF;
+    public OpenCodeState state { get { return _state; } }
+
+    public signal void state_changed (OpenCodeState state);
+
+    public OpenCodeService (WindowSession session) {
+        this.session = session;
+        this.logger = session.logger_service;
+
+        this.server = new OpenCodeServer (session);
+        this.client = new OpenCodeClient (logger);
+        this.event_stream = new OpenCodeEventStream (client, logger);
+        this.chat_model = new OpenCodeChatModel (session);
+
+        server.url_detected.connect ((url) => {
+            verify_health.begin (url);
+        });
+        server.status_changed.connect ((status) => {
+            switch (status) {
+            case OpenCodeServerStatus.STARTING:
+                set_state (OpenCodeState.STARTING);
+                break;
+            case OpenCodeServerStatus.READY:
+                if (_state != OpenCodeState.BUSY) {
+                    set_state (OpenCodeState.CONNECTED);
+                }
+                break;
+            case OpenCodeServerStatus.FAILED:
+                set_state (OpenCodeState.FAILED);
+                break;
+            case OpenCodeServerStatus.STOPPED:
+                if (_state != OpenCodeState.FAILED) {
+                    set_state (OpenCodeState.OFF);
+                }
+                break;
+            }
+        });
+        server.process_exited.connect (() => {
+            event_stream.stop ();
+            client.clear_endpoint ();
+            if (_state == OpenCodeState.BUSY) {
+                chat_model.add_note (_("Сервер OpenCode завершился"));
+            }
+        });
+        server.start_error.connect ((message) => {
+            chat_model.add_note (message);
+        });
+
+        event_stream.event.connect ((type, data, source) => {
+            chat_model.handle_event (type, data, source);
+            switch (type) {
+            case "session.execution.started":
+                set_state (OpenCodeState.BUSY);
+                break;
+            case "session.execution.succeeded":
+            case "session.execution.failed":
+            case "session.execution.interrupted":
+                if (_state == OpenCodeState.BUSY) {
+                    set_state (OpenCodeState.CONNECTED);
+                }
+                break;
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------
+    // Жизненный цикл
+    // ---------------------------------------------------------------
+
+    // Гарантирует, что API доступен. Ждёт завершения запуска (до 20 с).
+    public async bool ensure_running () {
+        var settings = SettingsService.get_instance ();
+        if (!settings.opencode_enabled) {
+            logger.info (LOG_DOMAIN, "Интеграция OpenCode отключена в настройках");
+            set_state (OpenCodeState.FAILED);
+            return false;
+        }
+        if (_state == OpenCodeState.CONNECTED || _state == OpenCodeState.BUSY) {
+            return true;
+        }
+        yield server.start ();
+
+        int waited = 0;
+        while (server.status == OpenCodeServerStatus.STARTING && waited < START_TIMEOUT_MS) {
+            yield delay_ms (200);
+            waited += 200;
+        }
+        return _state == OpenCodeState.CONNECTED || _state == OpenCodeState.BUSY;
+    }
+
+    private async void verify_health (string url) {
+        client.set_endpoint (url, server.password);
+        bool ok = yield client.health_check ();
+        if (ok) {
+            logger.info (LOG_DOMAIN, "Health-check пройден: " + url);
+            server.mark_ready ();
+            event_stream.start (url);
+        } else {
+            logger.error (LOG_DOMAIN, "Health-check /api/info не прошёл");
+            server.stop ();
+            set_state (OpenCodeState.FAILED);
+        }
+    }
+
+    public void stop_server () {
+        server.stop ();
+    }
+
+    public void shutdown () {
+        event_stream.stop ();
+        server.stop ();
+    }
+
+    // ---------------------------------------------------------------
+    // Работа с сессиями и промптами
+    // ---------------------------------------------------------------
+
+    public async void send_prompt (string text) {
+        var trimmed = text.strip ();
+        if (trimmed == "") {
+            return;
+        }
+        if (!yield ensure_running ()) {
+            chat_model.add_note (_("Сервер OpenCode недоступен"));
+            return;
+        }
+        if (current_session_id == "") {
+            var sid = yield client.create_session ();
+            if (sid == null) {
+                chat_model.add_note (_("Не удалось создать сессию"));
+                return;
+            }
+            current_session_id = sid;
+            chat_model.attach_session (sid);
+        }
+        chat_model.add_user_message (trimmed);
+        set_state (OpenCodeState.BUSY);
+        bool ok = yield client.send_prompt (current_session_id, trimmed);
+        if (!ok) {
+            if (_state == OpenCodeState.BUSY) {
+                set_state (OpenCodeState.CONNECTED);
+            }
+            chat_model.add_note (_("Не удалось отправить сообщение"));
+        }
+    }
+
+    public void new_conversation () {
+        current_session_id = "";
+        chat_model.new_conversation ();
+    }
+
+    public async void interrupt_current () {
+        if (current_session_id != "" && _state == OpenCodeState.BUSY) {
+            yield client.interrupt_session (current_session_id);
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Вспомогательные
+    // ---------------------------------------------------------------
+
+    private void set_state (OpenCodeState s) {
+        if (_state != s) {
+            _state = s;
+            state_changed (s);
+        }
+    }
+
+    private async void delay_ms (int ms) {
+        var source = new TimeoutSource (ms);
+        source.set_callback (delay_ms.callback);
+        source.attach ();
+        yield;
+    }
+}

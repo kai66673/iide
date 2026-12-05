@@ -38,6 +38,32 @@
   `GET /api/info` — version/pid/urls; общий фоновый сервис (порт 4096) требует
   неизвестный нам пароль → **в iide используем выделенный `serve` на окно**.
 
+## Живой прогон curl (v2.4.5, промпт через strata-стрим, 05.12.2026)
+
+- Полный раунд-трип подтверждён: prompt → `session.inbox.enqueued` →
+  `session.execution.started` → `session.reasoning.started/delta/ended` →
+  `session.text.started/delta/ended` → `session.step.started/first-token/
+  streamed/ended` → `session.execution.succeeded`.
+- Дельта в `session.text.delta`/`session.reasoning.delta` лежит в поле
+  **`delta`** (не `text`) — ChatModel накрывает своим lenient-бором.
+- `session.usage.updated`: `{cost:<num>, tokens:{input,output,reasoning,
+  cache:{read,write}}}` — совпало с реализацией.
+- Есть ненаблюдаемые в ChatModel типы: `session.step.*`, `session.inbox.*`,
+  `session.renamed` (уходят в debug-лог) — на них можно позже перевести
+  индикатор «first-token».
+- `session.tool.*` в прогоне не попадались (пинг без инструментов) — имена полей
+  call-id по-прежнему догадка (`callID|callId|toolCallID|id`).
+- Replay `GET /api/session/{sid}/message`: assistant-сообщение с `content`
+  списком частей `type:"reasoning"|"text"` (у reasoning есть `time`), user —
+  `{text}`; у ассистента также `agent`, `model`, `finish`, `cost`, `tokens`.
+- **`GET /api/model` пуст и при глобально настроенном провайдере** (проверено
+  в проектной папке) — селектор моделей из этого эндпоинта бесполезен, дефолт
+  берётся из глобального конфига opencode.
+- **`GET /api/session` отдаёт сессии глобально** (не только своего location) —
+  история сессий в UI требует фильтрации по `projectID`/`location`.
+- При занятом однослотовом локальном инференсе исполнение может «висеть»
+  десятки секунд без терминального события — не считается ошибкой клиента.
+
 ## Архитектура
 
 ### Слой сервисов — `src/Services/OpenCode/` (новые файлы)
@@ -104,15 +130,19 @@
 
 ## Чек-лист файлов
 
-- [ ] `src/Services/OpenCode/OpenCodeServer.vala` (новый)
-- [ ] `src/Services/OpenCode/OpenCodeClient.vala` (новый)
-- [ ] `src/Services/OpenCode/OpenCodeEventStream.vala` (новый)
-- [ ] `src/Services/OpenCode/OpenCodeChatModel.vala` (новый)
-- [ ] `src/Widgets/Panels/OpenCode/OpenCodePanel.vala` (новый)
-- [ ] `src/Widgets/Panels/OpenCode/ChatView.vala` (новый)
-- [ ] `src/Widgets/Panels/OpenCode/PromptInput.vala` (новый)
-- [ ] `src/Services/WindowSession.vala` — поле `opencode_service`
-- [ ] `src/window.vala` — панель в список (~558–569)
-- [ ] `src/meson.build` — soup-3.0 + новые файлы
-- [ ] `data/*.gschema.xml` — новые ключи + `SettingsService`
+- [x] `src/Services/OpenCode/OpenCodeServer.vala` (новый)
+- [x] `src/Services/OpenCode/OpenCodeClient.vala` (новый)
+- [x] `src/Services/OpenCode/OpenCodeEventStream.vala` (новый)
+- [x] `src/Services/OpenCode/OpenCodeChatModel.vala` (новый)
+- [x] `src/Services/OpenCode/OpenCodeService.vala` (фасад, вне первоначального плана)
+- [x] `src/Widgets/Panels/OpenCode/OpenCodePanel.vala` (новый)
+- [x] `src/Widgets/Panels/OpenCode/OpenCodeChatView.vala` (новый)
+- [x] `src/Widgets/Panels/OpenCode/OpenCodePromptInput.vala` (новый)
+- [x] `src/Services/WindowSession.vala` — поле `opencode_service`
+- [x] `src/window.vala` — панель в список + `reveal_opencode_panel()`
+- [x] `src/meson.build` — libsoup-3.0 + новые файлы
+- [x] `data/*.gschema.xml` — новые ключи + `SettingsService`
+- [x] `PreferencesDialog` — страница OpenCode (вкл/автостарт/путь к бинарю)
+- [x] Экшены: `show-opencode-panel`, `opencode-new-chat` (без дефолтных клавиш)
+- [ ] Сессии: popover истории (фильтр по projectID!), текущая сессия в `.iide/workspace.json`
 - [ ] (опция) fallback-TUI вкладка

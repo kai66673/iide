@@ -195,6 +195,45 @@ public class Iide.PreferencesDialog : Adw.PreferencesWindow {
         projects_group.add (recent_projects_row);
         projects_page.add (projects_group);
 
+        var opencode_page = new Adw.PreferencesPage () {
+            title = _("OpenCode"),
+            icon_name = "chat-message-new-symbolic"
+        };
+
+        var opencode_group = new Adw.PreferencesGroup () {
+            title = _("OpenCode AI Integration")
+        };
+
+        var opencode_enabled_row = new Adw.SwitchRow () {
+            title = _("Enable OpenCode"),
+            subtitle = _("Enable the OpenCode AI assistant panel")
+        };
+        opencode_enabled_row.active = settings.opencode_enabled;
+        opencode_enabled_row.notify["active"].connect (() => {
+            settings.opencode_enabled = opencode_enabled_row.active;
+        });
+        opencode_group.add (opencode_enabled_row);
+
+        var opencode_auto_start_row = new Adw.SwitchRow () {
+            title = _("Auto-start Server"),
+            subtitle = _("Start 'opencode serve' automatically when a project opens")
+        };
+        opencode_auto_start_row.active = settings.opencode_auto_start;
+        opencode_auto_start_row.notify["active"].connect (() => {
+            settings.opencode_auto_start = opencode_auto_start_row.active;
+        });
+        opencode_group.add (opencode_auto_start_row);
+
+        var opencode_binary_row = new Adw.EntryRow () {
+            title = _("OpenCode Binary Path"),
+        };
+        opencode_binary_row.text = settings.opencode_binary_path;
+        opencode_binary_row.notify["text"].connect (() => {
+            settings.opencode_binary_path = opencode_binary_row.text;
+        });
+        opencode_group.add (opencode_binary_row);
+        opencode_page.add (opencode_group);
+
         var shortcuts_page = new Adw.PreferencesPage () {
             title = _("Shortcuts"),
             icon_name = "input-keyboard-symbolic"
@@ -255,6 +294,7 @@ public class Iide.PreferencesDialog : Adw.PreferencesWindow {
         add (appearance_page);
         add (editor_page);
         add (projects_page);
+        add (opencode_page);
         add (shortcuts_page);
     }
 }

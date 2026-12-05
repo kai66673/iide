@@ -37,6 +37,7 @@ public class Iide.WindowSession : Object {
     public TextLineMarkService breakpoint_service { get; construct set; }
     private TextLineMarkService[] marks_services;
     public FileOperationsService file_operations_service { get; construct set; }
+    public OpenCodeService opencode_service { get; construct set; }
 
     // GTK-виджеты проекта
     public Panel.Grid grid { get; construct set; }
@@ -69,6 +70,12 @@ public class Iide.WindowSession : Object {
         this.marks_services = { this.bookmark_service, this.breakpoint_service };
 
         this.file_operations_service = new FileOperationsService (this);
+
+        this.opencode_service = new OpenCodeService (this);
+        var settings = SettingsService.get_instance ();
+        if (settings.opencode_enabled && settings.opencode_auto_start) {
+            this.opencode_service.ensure_running.begin ();
+        }
 
         // GTK-виджеты проекта
         this.grid = window.grid;

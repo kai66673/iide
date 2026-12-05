@@ -53,6 +53,14 @@ iide_sources = [
     'Widgets/Panels/DapVariables/DapVariablesPanel.vala',
     'Widgets/Panels/DapCallStack/DapCallStackWidget.vala',
     'Widgets/Panels/DapCallStack/DapCallStackPanel.vala',
+    'Services/OpenCode/OpenCodeServer.vala',
+    'Services/OpenCode/OpenCodeClient.vala',
+    'Services/OpenCode/OpenCodeEventStream.vala',
+    'Services/OpenCode/OpenCodeChatModel.vala',
+    'Services/OpenCode/OpenCodeService.vala',
+    'Widgets/Panels/OpenCode/OpenCodeChatView.vala',
+    'Widgets/Panels/OpenCode/OpenCodePromptInput.vala',
+    'Widgets/Panels/OpenCode/OpenCodePanel.vala',
     'Services/Utils.vala',
     'Services/JsonUtils.vala',
     'Services/StyleManager.vala',
@@ -121,6 +129,7 @@ iide_deps = [
     dependency('gee-0.8'),
     dependency('json-glib-1.0'),
     dependency('jsonrpc-glib-1.0'),
+    dependency('libsoup-3.0'),
 ]
 
 iide_sources += gnome.compile_resources('iide-resources', 'iide.gresource.xml', c_name: 'iide')

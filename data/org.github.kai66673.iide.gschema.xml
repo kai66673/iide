@@ -156,5 +156,23 @@
 			<summary>Custom shortcuts</summary>
 			<description>JSON string mapping action IDs to keyboard shortcuts</description>
 		</key>
+
+		<key name="opencode-enabled" type="b">
+			<default>true</default>
+			<summary>Enable OpenCode integration</summary>
+			<description>Whether the OpenCode AI panel integration is enabled</description>
+		</key>
+
+		<key name="opencode-auto-start" type="b">
+			<default>false</default>
+			<summary>Auto-start OpenCode server</summary>
+			<description>Whether to start opencode serve automatically on project open</description>
+		</key>
+
+		<key name="opencode-binary-path" type="s">
+			<default>""</default>
+			<summary>OpenCode binary path</summary>
+			<description>Custom path to the opencode executable (empty = search in PATH)</description>
+		</key>
 	</schema>
 </schemalist>
