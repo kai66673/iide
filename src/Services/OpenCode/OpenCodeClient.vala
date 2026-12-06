@@ -431,6 +431,31 @@ public class Iide.OpenCodeClient : GLib.Object {
         return parse_form (node);
     }
 
+    // Сессия, к которой относится кадр потока. sessionID лежит на верхнем уровне
+    // data, КРОМЕ form.created — там он вложен в data.form (замер по живым кадрам
+    // v2.4.5: 4 из 4 кадров form.created вложенные, все прочие типы верхом). Один
+    // уровень вложенности покрывает и form.*, и permission.* с теми же обёртками
+    public static string? event_sid (Json.Object? data) {
+        if (data == null) {
+            return null;
+        }
+        string? top = string_member (data, "sessionID");
+        if (top != null && top != "") {
+            return top;
+        }
+        string[] wrappers = { "form", "permission", "info" };
+        foreach (string key in wrappers) {
+            var o = object_member (data, key);
+            if (o != null) {
+                string? nested = string_member (o, "sessionID");
+                if (nested != null && nested != "") {
+                    return nested;
+                }
+            }
+        }
+        return null;
+    }
+
     private static OpenCodeFormInfo? parse_form (Json.Node? node) {
         if (node == null || node.get_node_type () != Json.NodeType.OBJECT) {
             return null;

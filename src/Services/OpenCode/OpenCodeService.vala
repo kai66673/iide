@@ -265,15 +265,30 @@ public class Iide.OpenCodeService : GLib.Object {
                 }
                 break;
             }
-            case "form.created":
+            case "form.created": {
+                // опросы чужих сессий (моё агентское исполнение, TUI, другой
+                // проект) не должны ни шуметь в уведомлениях, ни попадать в чат:
+                // карточку отсекает фильтр ChatModel, тут — само уведомление
+                var fsid = event_session_id (data);
+                if (fsid != "" && fsid != current_session_id) {
+                    logger.debug (LOG_DOMAIN, "Опрос из чужой сессии %s (у нас %s) — не показываем".printf (
+                        fsid, current_session_id != "" ? current_session_id : "нет сессии"));
+                    break;
+                }
                 logger.info (LOG_DOMAIN, "Вопрос от модели: ждём ответа пользователя");
                 notify_attention ();
                 break;
+            }
             case "form.replied":
             case "form.cancelled":
-            case "permission.replied":
+            case "permission.replied": {
+                var fsid = event_session_id (data);
+                if (fsid != "" && fsid != current_session_id) {
+                    break;
+                }
                 notify_attention ();
                 break;
+            }
             case "session.usage.updated":
                 update_context_from_usage (data);
                 break;
@@ -746,6 +761,14 @@ public class Iide.OpenCodeService : GLib.Object {
         reset_context_stats ();
         chat_model.new_conversation ();
         persist_session ();
+        // положительная отметка: прежнее исполнение (если оно шло) продолжается на
+        // сервере, но в чат его события больше не идут — это не потеря, а норма.
+        // Без строки в логе пустой чат неотличим от утечки/облома
+        if (running_session_id != "") {
+            logger.info (LOG_DOMAIN,
+                "Новый диалог: исполнение %s продолжается, его события в чат не пойдут"
+                .printf (running_session_id));
+        }
     }
 
     // удаление сессии из попапа истории (DELETE → 204). Занятую сессию не
@@ -1678,11 +1701,9 @@ public class Iide.OpenCodeService : GLib.Object {
     private string running_session_id = "";
 
     private static string event_session_id (Json.Object? data) {
-        if (data == null || !data.has_member ("sessionID") ||
-            data.get_member ("sessionID").get_value_type () != typeof (string)) {
-            return "";
-        }
-        return data.get_string_member ("sessionID");
+        // общий разбор сессии кадра (у form.created sessionID вложен в data.form)
+        string? sid = OpenCodeClient.event_sid (data);
+        return sid ?? "";
     }
 
     // относится ли локация события к проекту этого окна. Общий сервис держит одно

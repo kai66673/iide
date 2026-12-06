@@ -393,7 +393,9 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         session_id = sid;
     }
 
-    public void new_conversation () {
+    // Полный сброс чата. ВАЖНО: session_id здесь не трогается — replay() вызывает
+    // именно этот сброс, а сессию к чату привязывает вызывающий код (switch_session)
+    private void reset_chat_state () {
         items.remove_all ();
         tool_items.clear ();
         user_msg_ids.clear ();
@@ -409,6 +411,15 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         current_reasoning = null;
         current_status = null;
         current_usage = null;
+    }
+
+    // «Новый диалог»: чат пустой и своей сессии ещё нет. session_id обязан
+    // обнулиться — иначе (как было) фильтр ниже продолжал пропускать события
+    // прежней сессии, и пока S1 исполнялась, её текст/_reasoning_ и карточки
+    // дорисовывались в пустом чате новой сессии
+    public void new_conversation () {
+        reset_chat_state ();
+        session_id = "";
     }
 
     public void add_user_message (string text, string? msg_id = null, string attach = "") {
@@ -461,7 +472,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
 
     // Заполнение списка разложенной историей из REST (см. OpenCodeClient.list_messages)
     public void replay (Gee.ArrayList<OpenCodeHistoryPart> parts) {
-        new_conversation ();
+        reset_chat_state ();
         replaying = true;
         foreach (var p in parts) {
             switch (p.role) {
@@ -525,9 +536,20 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     // -------------------------------------------------------------------
 
     public void handle_event (string type, Json.Object? data, string raw_source) {
-        // фильтруем события чужих сессий
-        string? sid = str_member (data, { "sessionID" });
-        if (sid != null && session_id != "" && sid != session_id) {
+        // Фильтр событий чужих сессий — строгий. Замер по 88 777 живым кадрам
+        // общего сервиса: sessionID есть на верхнем уровне у всех нужных типов,
+        // КРОМЕ form.created — там он вложен в data.form. Прежняя наивная сверка
+        // по data.sessionID давала null для form.created, карточка проходила фильтр,
+        // и опросы из чужих сессий (моё агентское исполнение, TUI, окно другого
+        // проекта) приезжали в чат просматриваемой сессии.
+        // Пустой session_id («новый диалог», своя сессия ещё не создана) — тоже
+        // повод отбросить: иначе хвост прежней сессии дорисовывался в пустом чате.
+        string? sid = OpenCodeClient.event_sid (data);
+        if (sid == null || session_id == "" || sid != session_id) {
+            if (sid != null && (type.has_prefix ("form.") || type.has_prefix ("permission."))) {
+                logger.debug (LOG_DOMAIN, "Карточка %s из чужой сессии %s отброшена (у нас %s)".printf (
+                    type, sid, session_id != "" ? session_id : "нет сессии"));
+            }
             return;
         }
 
