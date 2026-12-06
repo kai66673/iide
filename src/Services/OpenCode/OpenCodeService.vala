@@ -187,7 +187,7 @@ public class Iide.OpenCodeService : GLib.Object {
     // собственная сигнальная обвязка сервисного слоя — один раз из конструктора
     // (event_stream.event, восстановление сессии, ответы форм/разрешений)
     private void wire_service_signals () {
-        event_stream.event.connect ((type, data, source) => {
+        event_stream.event.connect ((type, data, source, loc_dir) => {
             chat_model.handle_event (type, data, source);
             switch (type) {
             case "project.updated":
@@ -217,8 +217,19 @@ public class Iide.OpenCodeService : GLib.Object {
             case "session.execution.started":
                 // выполнение привязано к сессии из события: BUSY показываем для
                 // той сессии, которую смотрим, а «занятость» помним для всех —
-                // это нужно и для корректного прерывания, и для переключения
+                // это нужно и для корректного прерывания, и для переключения.
+                // НО: общий сервис вещает события всех проектов и клиентов,
+                // поэтому чужие локации (моё агентское исполнение, TUI в другом
+                // проекте, окно другого проекта) в running_session_id не пишем —
+                // иначе interrupt_current («Прервать» в шапке) пошлёт прерывание
+                // в чужую сессию
                 var xsid = event_session_id (data);
+                if (!own_location (loc_dir)) {
+                    logger.debug (LOG_DOMAIN,
+                        "Чужая локация на старте исполнения: %s (сессия %s) — занятость не запоминаем".printf (
+                            loc_dir, xsid != "" ? xsid : "?"));
+                    break;
+                }
                 running_session_id = xsid != "" ? xsid : current_session_id;
                 if (xsid == "" || xsid == current_session_id) {
                     set_state (OpenCodeState.BUSY);
@@ -555,10 +566,12 @@ public class Iide.OpenCodeService : GLib.Object {
     // (file:///path?start=N&end=M). Строки 1-базовые и включительные — проверено
     // на живом сервере 2.4.5: start=10&end=12 вернул ровно sed -n '10,12p'.
     // Так фрагмент попадает в контекст модели как файл, а не как пересказанный
-    // текст: start_line/end_line == 0 → прикладываем файл целиком (без query)
+    // текст: start_line/end_line == 0 → прикладываем файл целиком (без query);
+    // attach_fragment == false → вложения нет вовсе, и в промпте прямо сказано
+    // прочитать файл самому (для огромных выделений/файлов — см. application.vala)
     public void ask_about_range (string file_uri, int start_line, int end_line,
                                  Iide.OpenCodeAskKind kind, string extra = "",
-                                 bool buffer_dirty = false) {
+                                 bool buffer_dirty = false, bool attach_fragment = true) {
         if (file_uri == "") {
             return;
         }
@@ -577,49 +590,83 @@ public class Iide.OpenCodeService : GLib.Object {
         var prompt = new StringBuilder ();
         switch (kind) {
         case Iide.OpenCodeAskKind.EXPLAIN:
-            prompt.append_printf ("Разбери код из приложенного фрагмента файла %s", name);
-            append_range_hint (prompt, start_line, end_line);
+            if (attach_fragment) {
+                prompt.append_printf ("Разбери код из приложенного фрагмента файла %s", name);
+            } else {
+                prompt.append_printf ("Разбери код в файле %s", name);
+            }
+            append_range_hint (prompt, start_line, end_line, attach_fragment);
             prompt.append (": что он делает, как устроен поток управления, "
                 + "от каких внешних состояний зависит и какие у него побочные эффекты. "
                 + "Отвечай по-русски. Ничего не редактируй — только разбор.");
+            append_attach_note (prompt, start_line, end_line, attach_fragment);
             break;
         case Iide.OpenCodeAskKind.REFACTOR:
-            prompt.append_printf ("Предложи рефакторинг кода из приложенного фрагмента файла %s", name);
-            append_range_hint (prompt, start_line, end_line);
+            if (attach_fragment) {
+                prompt.append_printf ("Предложи рефакторинг кода из приложенного фрагмента файла %s",
+                                      name);
+            } else {
+                prompt.append_printf ("Предложи рефакторинг кода в файле %s", name);
+            }
+            append_range_hint (prompt, start_line, end_line, attach_fragment);
             prompt.append (". Сначала — короткий список конкретных проблем и что "
                 + "улучшает каждая правка, затем — изменённый фрагмент одним блоком кода. "
                 + "Сам файл не редактируй: это предложение, правки подтвердит пользователь. "
                 + "Отвечай по-русски.");
+            append_attach_note (prompt, start_line, end_line, attach_fragment);
             break;
         case Iide.OpenCodeAskKind.FIX_DIAGNOSTICS:
             prompt.append_printf ("В файле %s есть диагностики LSP:\n%s\n", name, extra);
-            prompt.append ("Исправь их в этом файле, опираясь на приложенный фрагмент. "
-                + "Если диагностика относится к коду вне приложенного диапазона — "
-                + "скажи об этом отдельно, не правь наугад. После правок кратко "
-                + "опиши причину каждой. Отвечай по-русски.");
+            if (attach_fragment) {
+                prompt.append ("Исправь их в этом файле, опираясь на приложенный фрагмент. "
+                    + "Если диагностика относится к коду вне приложенного диапазона — "
+                    + "скажи об этом отдельно, не правь наугад. После правок кратко "
+                    + "опиши причину каждой. Отвечай по-русски.");
+            } else {
+                prompt.append ("Исправь их в этом файле. Файл не приложен — он слишком "
+                    + "большой; прочитай нужные участки сам (например read c offset/limit) "
+                    + "и правь только по месту диагностик. После правок кратко опиши "
+                    + "причину каждой. Отвечай по-русски.");
+            }
             break;
         }
         if (buffer_dirty) {
             // редактор ещё не сохранил буфер — сервер читает файл с диска,
             // об этом надо сказать прямо, иначе разбор будет про старый код
-            prompt.append ("\n\nВнимание: буфер в редакторе не сохранён, "
-                + "приложенный фрагмент взят с диска (возможно, устарел).");
+            prompt.append (attach_fragment
+                ? "\n\nВнимание: буфер в редакторе не сохранён, "
+                  + "приложенный фрагмент взят с диска (возможно, устарел)."
+                : "\n\nВнимание: буфер в редакторе не сохранён, файл на диске может "
+                  + "отличаться от того, что видит пользователь.");
         }
 
         logger.info (LOG_DOMAIN, "Запрос из редактора: %s %s (%s%s)".printf (
             ask_kind_name (kind), file_uri,
-            start_line > 0 ? "%d-%d".printf (start_line, end_line) : "весь файл",
+            attach_mode_label (start_line, end_line, attach_fragment),
             buffer_dirty ? ", буфер не сохранён" : ""));
         // что реально уехало в модель — промпт целиком (первые строки) и урна
         // вложения: по этим строкам видно, не потерялся ли фрагмент
         logger.debug (LOG_DOMAIN, "Промпт из редактора: %s… | вложение: %s".printf (
-            prompt.str.length > 110 ? prompt.str.substring (0, 110) : prompt.str, attach));
+            prompt.str.length > 110 ? prompt.str.substring (0, 110) : prompt.str,
+            attach_fragment ? attach : "нет"));
         chat_model.add_note (_("💬 %s: %s").printf (ask_kind_title (kind), name));
-        string[] uris = { attach };
-        send_prompt.begin (prompt.str, uris);
+        if (!attach_fragment) {
+            // читателю чата видно, что контекст модель будет добывать сама
+            chat_model.add_note (start_line > 0 && end_line >= start_line
+                ? _("📎 Фрагмент не приложен (%d строк) — модель прочитает его сама")
+                      .printf (end_line - start_line + 1)
+                : _("📎 Файл не приложен (слишком большой) — модель прочитает его сама"));
+        }
+        if (attach_fragment) {
+            string[] uris = { attach };
+            send_prompt.begin (prompt.str, uris);
+        } else {
+            send_prompt.begin (prompt.str, null);
+        }
     }
 
-    private void append_range_hint (StringBuilder prompt, int start_line, int end_line) {
+    private void append_range_hint (StringBuilder prompt, int start_line, int end_line,
+                                    bool attached) {
         if (start_line > 0 && end_line >= start_line) {
             // append_printf, а не printf: StringBuilder.printf === g_string_printf,
             // он ЗАМЕНЯЕТ содержимое буфера — так теряется уже набранная первая
@@ -629,9 +676,36 @@ public class Iide.OpenCodeService : GLib.Object {
             } else {
                 prompt.append_printf (" (строки %d–%d)", start_line, end_line);
             }
-        } else {
+        } else if (attached) {
             prompt.append (" (файл целиком)");
+        } else {
+            prompt.append (" во всём файле");
         }
+    }
+
+    // когда вложения нет (фрагмент/файл слишком большой) — об этом надо сказать
+    // прямо, иначе задание повиснет без контекста: модель читает сама
+    private void append_attach_note (StringBuilder prompt, int start_line, int end_line,
+                                     bool attached) {
+        if (attached) {
+            return;
+        }
+        if (start_line > 0 && end_line >= start_line) {
+            prompt.append_printf ("\n\nФрагмент не приложен — он слишком большой. "
+                + "Прочитай строки %d–%d сам, например read c offset/limit.",
+                start_line, end_line);
+        } else {
+            prompt.append ("\n\nФайл не приложен — он слишком большой. Прочитай его сам, "
+                + "например read c offset/limit.");
+        }
+    }
+
+    // как режим вложения выглядит в логе
+    private static string attach_mode_label (int start_line, int end_line, bool attached) {
+        if (!attached) {
+            return "без вложения";
+        }
+        return start_line > 0 ? "%d-%d".printf (start_line, end_line) : "весь файл";
     }
 
     private string ask_kind_name (Iide.OpenCodeAskKind kind) {
@@ -1647,6 +1721,22 @@ public class Iide.OpenCodeService : GLib.Object {
             return "";
         }
         return data.get_string_member ("sessionID");
+    }
+
+    // относится ли локация события к проекту этого окна. Общий сервис держит одно
+    // SSE-соединение на все проекты, поэтому одемой сверки по sessionID мало.
+    // Считаем своими и вложенные папки (TUI/CLI, запущенный в подпапке проекта),
+    // и родительские (если iide открыл подпапку проекта, к которому идёт TUI).
+    // Пустая локация (кадр без location, dedicated-сервер) — считаем своей
+    private bool own_location (string loc_dir) {
+        if (loc_dir == "") {
+            return true;
+        }
+        string? root = session.get_project_root_path ();
+        if (root == null || root == "" || loc_dir == root) {
+            return true;
+        }
+        return loc_dir.has_prefix (root + "/") || root.has_prefix (loc_dir + "/");
     }
 
     private void set_state (OpenCodeState s) {

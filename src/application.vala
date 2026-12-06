@@ -1084,6 +1084,10 @@ private class Iide.OpenCodeAskHelper {
 // «Объяснить выделение» / «Рефакторинг выделение»: промпт + file-вложение с
 // диапазоном строк выделения (без выделения — строка под курсором)
 private class Iide.OpenCodeAskSelectionAction : Iide.AppAction {
+    // длиннее этого выделение не прикладываем во вложении — вместо этого в промпте
+    // ссылка на файл и строки, а модель читает их сама
+    private const int MAX_ATTACH_LINES = 600;
+
     private Iide.OpenCodeAskKind kind;
 
     public OpenCodeAskSelectionAction (Iide.OpenCodeAskKind kind) {
@@ -1149,8 +1153,18 @@ private class Iide.OpenCodeAskSelectionAction : Iide.AppAction {
                 selected ? "выделение" : "строка под курсором",
                 start_line, end_line,
                 view.buffer.get_modified () ? ", буфер не сохранён" : ""));
+        // сверх порога фрагмент не прикладываем: вложение — это дорогой контекст
+        // (лимит вложения 20 МБ, а не лимит окна модели), при нужде модель сама
+        // читает файл read-инструментом; в промпте остаётся прямая ссылка на строки
+        bool attach = end_line - start_line + 1 <= MAX_ATTACH_LINES;
+        if (!attach) {
+            win.session.logger_service.info ("OPENCODE",
+                "Контекстный экшен: выделение %d строк > %d — вложение не прикладываем"
+                    .printf (end_line - start_line + 1, MAX_ATTACH_LINES));
+        }
         win.session.opencode_service.ask_about_range (view.uri, start_line, end_line,
-                                                      kind, "", view.buffer.get_modified ());
+                                                      kind, "",
+                                                      view.buffer.get_modified (), attach);
         win.reveal_opencode_panel ();
     }
 }
@@ -1163,6 +1177,9 @@ private class Iide.OpenCodeFixDiagnosticsAction : Iide.AppAction {
     // шире этого диапазона не прикладываем: файл целиком дешевле в разборе,
     // чем огородный ханк, и модель всё равно его прочитает сама
     private const int MAX_SPAN = 400;
+    // но и целиком прикладываем не любой: файл длиннее этого отправляем без
+    // вложения, с прямой ссылкой на диагностики в промпте (модель читает сама)
+    private const int MAX_WHOLE_FILE_LINES = 900;
 
     public override string id { get { return "opencode-fix-diagnostics"; } }
     public override string name { get { return _("Исправить диагностику"); } }
@@ -1203,18 +1220,23 @@ private class Iide.OpenCodeFixDiagnosticsAction : Iide.AppAction {
         int last_line = buffer.get_line_count ();
         int start_line = int.max (1, min_line - PAD_LINES);
         int end_line = int.min (last_line, max_line + PAD_LINES);
+        bool attach = true;
         if (end_line - start_line + 1 > MAX_SPAN) {
             start_line = 0;     // 0 — приложить файл целиком (без ?start=&end=)
             end_line = 0;
+            attach = last_line <= MAX_WHOLE_FILE_LINES;
         }
         win.session.logger_service.info ("OPENCODE",
             "Диапазон вложения для диагностик: %s".printf (
-                start_line > 0 ? "%d-%d".printf (start_line, end_line) : "весь файл"));
+                attach
+                    ? (start_line > 0 ? "%d-%d".printf (start_line, end_line) : "весь файл")
+                    : "без вложения (в файле %d строк)".printf (last_line)));
         win.session.opencode_service.chat_model.add_note (
             _("🩹 Диагностик в файле: %d").printf (diags.size));
         win.session.opencode_service.ask_about_range (view.uri, start_line, end_line,
                                                       Iide.OpenCodeAskKind.FIX_DIAGNOSTICS,
-                                                      text, view.buffer.get_modified ());
+                                                      text, view.buffer.get_modified (),
+                                                      attach);
         win.reveal_opencode_panel ();
     }
 }

@@ -16,7 +16,12 @@ public class Iide.OpenCodeEventStream : GLib.Object {
     private string base_url = "";
     private bool running = false;
 
-    public signal void event (string type, Json.Object? data, string source);
+    // location_dir — location.directory кадра (к какому проекту относится событие).
+    // Общий сервис вещает на все проекты сразу, поэтому фильтровать по сессии
+    // недостаточно: нужно и сравнение локации с корнем окна (см. OpenCodeService).
+    // Пустая строка — в кадра нет location
+    public signal void event (string type, Json.Object? data, string source,
+                              string location_dir);
     public signal void connection_changed (bool connected);
 
     public OpenCodeEventStream (OpenCodeClient client, LoggerService logger) {
@@ -108,10 +113,24 @@ public class Iide.OpenCodeEventStream : GLib.Object {
             if (raw.has_member ("data") && raw.get_member ("data").get_node_type () == Json.NodeType.OBJECT) {
                 data = raw.get_member ("data").get_object ();
             }
-            event (type, data, payload);
+            event (type, data, payload, event_location_dir (raw));
         } catch (GLib.Error e) {
             logger.debug (LOG_DOMAIN, "Не удалось разобрать кадровый JSON: " + e.message);
         }
+    }
+
+    // location.directory кадра — корень проекта, к которому относится событие
+    private static string event_location_dir (Json.Object raw) {
+        if (!raw.has_member ("location")
+            || raw.get_member ("location").get_node_type () != Json.NodeType.OBJECT) {
+            return "";
+        }
+        var loc = raw.get_member ("location").get_object ();
+        if (!loc.has_member ("directory")
+            || loc.get_member ("directory").get_value_type () != typeof (string)) {
+            return "";
+        }
+        return loc.get_string_member ("directory");
     }
 
     private async void delay_ms (int ms) {
