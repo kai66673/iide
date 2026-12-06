@@ -14,6 +14,7 @@ public class Iide.OpenCodePanel : BasePanel {
     private Gtk.Image state_image;
     private Gtk.Label session_title_label;
     private Gtk.Button server_button;
+    private Gtk.Label server_info_label;
     private Gtk.MenuButton agent_button;
     private Gtk.Popover agent_popover;
     private Gtk.Box agent_pop_body;
@@ -75,6 +76,13 @@ public class Iide.OpenCodePanel : BasePanel {
         // в ноль, и кнопки шапки не съезжают влево (удаление/новая сессия)
         session_title_label.label = _("новый диалог");
         session_title_label.add_css_class ("dim-label");
+
+        // метка эндпоинта: общий фоновый сервис или свой serve + версия сервера
+        server_info_label = new Gtk.Label ("");
+        server_info_label.add_css_class ("dim-label");
+        server_info_label.add_css_class ("caption");
+        server_info_label.valign = Gtk.Align.CENTER;
+        server_info_label.visible = false;
 
         server_button = new Gtk.Button.with_label (_("Запустить"));
         server_button.clicked.connect (() => {
@@ -143,6 +151,7 @@ public class Iide.OpenCodePanel : BasePanel {
 
         header.prepend (state_button);
         header.prepend (session_title_label);
+        header.append (server_info_label);
         header.append (agent_button);
         header.append (server_button);
         header.append (session_button);
@@ -502,6 +511,8 @@ public class Iide.OpenCodePanel : BasePanel {
         state_button.remove_css_class ("ocst-wait");
         state_button.remove_css_class ("ocst-err");
 
+        update_server_info (state);
+
         switch (state) {
         case OpenCodeState.OFF:
             server_button.label = _("Запустить");
@@ -552,6 +563,25 @@ public class Iide.OpenCodePanel : BasePanel {
             break;
         }
         prompt_input.busy = (state == OpenCodeState.BUSY);
+    }
+
+    // метка эндпоинта в шапке: «общий сервис 2.4.5» или «serve 2.4.5» — при
+    // общей сессии важно видеть, что чат идёт через фоновый сервис (его видят
+    // TUI/CLI), а не через выделенный serve на окно
+    private void update_server_info (OpenCodeState state) {
+        if (state == OpenCodeState.OFF) {
+            server_info_label.visible = false;
+            return;
+        }
+        string ver = service.server_version_display;
+        string mode = service.shared_endpoint ? _("общий сервис") : _("serve");
+        server_info_label.label = ver != "" ? "%s %s".printf (mode, ver) : mode;
+        server_info_label.tooltip_text = _("Эндпоинт OpenCode: %s\nадрес: %s").printf (
+            service.shared_endpoint
+                ? _("общий фоновый сервис (сессии видны из TUI/CLI)")
+                : _("выделенный opencode serve (только это окно)"),
+            service.server_endpoint_display);
+        server_info_label.visible = true;
     }
 
     // переключение вида индикатора: спиннер (что-то выполняется) либо иконка
@@ -644,6 +674,10 @@ public class Iide.OpenCodePanel : BasePanel {
             }
             .opencode-panel .chat-user-bubble {
                 background-color: alpha(@accent_bg_color, 0.28);
+            }
+            /* текст, введённый не в этом окне (TUI/CLI/другое окно iide) */
+            .opencode-panel .chat-user-external {
+                opacity: 0.75;
             }
             .opencode-panel .chat-assistant-bubble {
                 background-color: alpha(@card_bg_color, 0.6);

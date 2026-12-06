@@ -141,7 +141,7 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         var usage_item = it as ChatUsageItem;
 
         if (user_item != null) {
-            return make_bubble (user_item.text, "chat-user-bubble", Gtk.Align.END);
+            return make_user_row (user_item);
         } else if (reasoning_item != null) {
             return make_thinking_row (reasoning_item);
         } else if (text_item != null) {
@@ -220,8 +220,26 @@ public class Iide.OpenCodeChatView : Gtk.Box {
     // Кусочки разметки
     // -------------------------------------------------------------------
 
-    private Gtk.Widget make_bubble (string text, string css_class, Gtk.Align align) {
-        var label = new Gtk.Label (text);
+    // пузырёк пользователя: свои тексты — просто пузырёк справа; внешние
+    // (TUI/CLI/другое окно) — приглушённый, с подписью «из другого клиента»
+    private Gtk.Widget make_user_row (ChatUserItem item) {
+        var bubble = make_bubble (item.text, "chat-user-bubble", Gtk.Align.END);
+        if (!item.external) {
+            return bubble;
+        }
+        bubble.add_css_class ("chat-user-external");
+        var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 2);
+        box.halign = Gtk.Align.END;
+        var caption = new Gtk.Label (_("из другого клиента"));
+        caption.add_css_class ("chat-meta");
+        caption.add_css_class ("dim-label");
+        caption.xalign = 1;
+        box.append (caption);
+        box.append (bubble);
+        return box;
+    }
+
+    private Gtk.Widget make_bubble (string text, string css_class, Gtk.Align align) {        var label = new Gtk.Label (text);
         label.wrap = true;
         label.xalign = 0;
         label.yalign = 0;

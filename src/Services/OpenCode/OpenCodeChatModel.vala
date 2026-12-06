@@ -18,7 +18,13 @@ public class Iide.ChatItemBase : GLib.Object {
 // Пользовательское сообщение (правый «пузырёк»)
 public class Iide.ChatUserItem : Iide.ChatItemBase {
     public string text { get; private set; default = ""; }
-    public ChatUserItem (string text) { this.text = text; }
+    // true — текст ввёл не iide (TUI/CLI/другое окно): в чате такой пузырёк
+    // помечается подписью «из другого клиента»
+    public bool external { get; private set; default = false; }
+    public ChatUserItem (string text, bool external = false) {
+        this.text = text;
+        this.external = external;
+    }
 }
 
 // Текст ассистента — стримится дельтами
@@ -403,14 +409,18 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         var payload = obj_member (item, "payload");
         string text = str_member (payload, { "text" }) ?? "";
         if (inbox_id != "" && user_msg_ids.contains (inbox_id)) {
+            logger.debug (LOG_DOMAIN, "Эхо своего промпта пропущено: %s".printf (inbox_id));
             return;
         }
         if (inbox_id != "") {
             user_msg_ids.add (inbox_id);
         }
         if (text != "") {
-            var bubble = new ChatUserItem (text);
+            // внешнее сообщение (TUI/CLI/другое окно iide) — пузырёк с пометкой
+            var bubble = new ChatUserItem (text, true);
             add_item (bubble);
+            logger.debug (LOG_DOMAIN, "Внешнее сообщение из inbox: %s (%s)".printf(
+                inbox_id, text.length > 60 ? text[:60] + "…" : text));
             if (exec_running && inbox_id != "") {
                 pending_bubbles[inbox_id] = bubble;
             }
@@ -736,6 +746,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 add_item (item);
                 reasoning_started_us = GLib.get_monotonic_time ();
                 split_parts.remove (key);
+                logger.debug (LOG_DOMAIN, "Steer: часть размышлений %s продолжается ниже пузырька".printf (key));
             } else {
                 item = reasoning_parts.get (key);
             }
@@ -768,6 +779,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 text_parts[key] = item;
                 add_item (item);
                 split_parts.remove (key);
+                logger.debug (LOG_DOMAIN, "Steer: текстовая часть %s продолжается ниже пузырька".printf (key));
             } else {
                 item = text_parts.get (key);
             }
@@ -811,6 +823,8 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     private void freeze_open_parts () {
         if (current_text != null && current_text_key != "") {
             split_parts.add (current_text_key);
+            logger.debug (LOG_DOMAIN, "Steer: текстовая часть %s закрыта границей доставки"
+                .printf (current_text_key));
             current_text = null;
         }
         if (current_reasoning != null && current_reasoning_key != "") {
@@ -823,6 +837,8 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 current_reasoning.content_changed ();
             }
             split_parts.add (current_reasoning_key);
+            logger.debug (LOG_DOMAIN, "Steer: часть размышлений %s закрыта границей доставки"
+                .printf (current_reasoning_key));
             current_reasoning = null;
             reasoning_started_us = 0;
         }
@@ -845,6 +861,8 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         ChatUserItem b = (ChatUserItem) bubble;
         uint pos;
         if (items.find (b, out pos) && pos != items.get_n_items () - 1) {
+            logger.debug (LOG_DOMAIN, "Steer: пузырёк %s перенесён с %u на %u"
+                .printf (inbox_id, pos, items.get_n_items () - 1));
             // разовое remove+insert (замена позиции) в этой сборке GTK bind не
             // перевыпускает — тот же pitfall, что и с items_changed(pos,1,1);
             // воспроизводим проверенный путь replay: снять весь список и

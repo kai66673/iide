@@ -61,6 +61,28 @@ public class Iide.OpenCodeService : GLib.Object {
         }
     }
 
+    // --- что показать в шапке про эндпоинт (M3: общий сервис vs свой serve) ---
+
+    // true — подключения ведут на общий фоновый сервис (opencode-server-mode=shared)
+    public bool shared_endpoint {
+        get { return active_mode != "dedicated"; }
+    }
+
+    // версия сервера: из последнего health-check (/api.info), для общего
+    // сервиса запасной источник — версия из ~/.local/state/opencode/service.json
+    public string server_version_display {
+        get {
+            if (client.server_version != "") {
+                return client.server_version;
+            }
+            return shared_endpoint ? discovery.service_version : "";
+        }
+    }
+
+    public string server_endpoint_display {
+        get { return provider != null ? provider.base_url : ""; }
+    }
+
     private void notify_attention () {
         attention_changed ();
     }
