@@ -478,6 +478,19 @@ public class Iide.OpenCodeService : GLib.Object {
         if (trimmed == "") {
             return;
         }
+        // Копия массива урн ДО первого await. Vala в async-трупампине сохраняет
+        // параметр-массив по ссылке (_data_->file_uris = file_uris, без копии), а
+        // вызывающий код вроде ask_about_range освобождает свой массив сразу за
+        // .begin() — к моменту client.send_prompt (после yield ensure_running)
+        // элементы уже free(). Проявлялось так: вложение уходило пустым, сервер
+        // писал files:[], и модель не получала фрагмент вовсе.
+        string[]? uris = null;
+        if (file_uris != null && file_uris.length > 0) {
+            uris = new string[file_uris.length];
+            for (int i = 0; i < file_uris.length; i++) {
+                uris[i] = file_uris[i];
+            }
+        }
         if (!yield ensure_running ()) {
             chat_model.add_note (_("Сервер OpenCode недоступен"));
             return;
@@ -499,9 +512,9 @@ public class Iide.OpenCodeService : GLib.Object {
         // с ним же, и эхо session.inbox.enqueued несёт inboxID == этот id — так
         // ChatModel отличает наше сообщение от внешних (TUI/CLI) и не дублирует
         string msg_id = make_msg_id ();
-        chat_model.add_user_message (trimmed, msg_id, attach_labels (file_uris));
+        chat_model.add_user_message (trimmed, msg_id, attach_labels (uris));
         set_state (OpenCodeState.BUSY);
-        string? sent_id = yield client.send_prompt (current_session_id, trimmed, msg_id, file_uris);
+        string? sent_id = yield client.send_prompt (current_session_id, trimmed, msg_id, uris);
         bool ok = sent_id != null;
         if (!ok) {
             // ID мог достаться от прежнего запуска opencode (сессии хранятся в
@@ -514,7 +527,7 @@ public class Iide.OpenCodeService : GLib.Object {
                 chat_model.attach_session (fresh_sid);
                 persist_session ();
                 adopt_project_hint ();
-                sent_id = yield client.send_prompt (fresh_sid, trimmed, msg_id, file_uris);
+                sent_id = yield client.send_prompt (fresh_sid, trimmed, msg_id, uris);
                 ok = sent_id != null;
             }
         }
@@ -597,6 +610,10 @@ public class Iide.OpenCodeService : GLib.Object {
             ask_kind_name (kind), file_uri,
             start_line > 0 ? "%d-%d".printf (start_line, end_line) : "весь файл",
             buffer_dirty ? ", буфер не сохранён" : ""));
+        // что реально уехало в модель — промпт целиком (первые строки) и урна
+        // вложения: по этим строкам видно, не потерялся ли фрагмент
+        logger.debug (LOG_DOMAIN, "Промпт из редактора: %s… | вложение: %s".printf (
+            prompt.str.length > 110 ? prompt.str.substring (0, 110) : prompt.str, attach));
         chat_model.add_note (_("💬 %s: %s").printf (ask_kind_title (kind), name));
         string[] uris = { attach };
         send_prompt.begin (prompt.str, uris);
@@ -604,10 +621,13 @@ public class Iide.OpenCodeService : GLib.Object {
 
     private void append_range_hint (StringBuilder prompt, int start_line, int end_line) {
         if (start_line > 0 && end_line >= start_line) {
+            // append_printf, а не printf: StringBuilder.printf === g_string_printf,
+            // он ЗАМЕНЯЕТ содержимое буфера — так теряется уже набранная первая
+            // строка промпта (именно так из промпта исчезало имя файла)
             if (end_line == start_line) {
-                prompt.printf (" (строка %d)", start_line);
+                prompt.append_printf (" (строка %d)", start_line);
             } else {
-                prompt.printf (" (строки %d–%d)", start_line, end_line);
+                prompt.append_printf (" (строки %d–%d)", start_line, end_line);
             }
         } else {
             prompt.append (" (файл целиком)");
