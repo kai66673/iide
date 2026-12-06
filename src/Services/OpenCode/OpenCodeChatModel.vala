@@ -1081,7 +1081,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     // M4.2: diff-карточки из GET /api/session/{sid}/diff
     public void show_diff (Gee.ArrayList<OpenCodeDiffInfo> diffs, string title) {
         if (diffs.is_empty) {
-            add_note (_("🗕 Изменений нет: сервер не вернул ни одного файла. Так бывает, если в ходе не правили файлы или если каталог сессии не в git — diff считается по VCS."));
+            add_note (_("🗕 Пустой diff: файлов ноль. Причина — либо в ходе не правили файлы, либо каталог сессии не в git (diff считается по VCS)"));
             return;
         }
         add_note (title);

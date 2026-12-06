@@ -82,6 +82,11 @@ public class Iide.OpenCodePanel : BasePanel {
         server_info_label = new Gtk.Label ("");
         server_info_label.add_css_class ("dim-label");
         server_info_label.add_css_class ("caption");
+        // шапка панели не должна расширяться из-за версии сервера: узкая
+        // панель в доке и так на пределе
+        server_info_label.ellipsize = Pango.EllipsizeMode.END;
+        server_info_label.max_width_chars = 16;
+        server_info_label.width_chars = 9;
         server_info_label.valign = Gtk.Align.CENTER;
         server_info_label.visible = false;
 

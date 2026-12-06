@@ -37,6 +37,15 @@ public class Iide.OpenCodeChatView : Gtk.Box {
 
         this.scroller = new Gtk.ScrolledWindow ();
         this.scroller.hscrollbar_policy = Gtk.PolicyType.NEVER;
+        // hscrollbar_policy=NEVER означает, что горизонтального скролла нет и
+        // минимальная ширина содержимого транслируется вверх по иерархии:
+        // одна нерасщепляемая строка (длинный путь в diff-заголовке,
+        // однострочная заметка про пустой diff) раздувала минимальную ширину
+        // панели и ломала раскладку доков — чат схлопывался по высоте.
+        // Лечится переносом/усечением в самих строках (make_meta_row,
+        // make_note_label, заголовок diff-карточки, ellipsize у строк патча),
+        // тут лишь нижняя граница, чтобы чат не исчезал совсем
+        this.scroller.min_content_width = 200;
         this.scroller.vexpand = true;
         this.scroller.can_focus = true;
         this.append (scroller);
@@ -172,6 +181,13 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         label.add_css_class ("chat-meta");
         label.add_css_class ("dim-label");
         label.xalign = 0;
+        // перенос обязателен: hscrollpolicy=NEVER, и однострочная заметка
+        // (например «Контекст сжат…» или текст про пустой diff) тянула
+        // минимальную ширину панели вверх и ломала раскладку доков
+        label.wrap = true;
+        label.wrap_mode = Pango.WrapMode.WORD_CHAR;
+        label.max_width_chars = 90;
+        label.hexpand = true;
         return label;
     }
 
@@ -383,12 +399,31 @@ public class Iide.OpenCodeChatView : Gtk.Box {
             mark = "±";
             break;
         }
-        var head = "🗕 %s %s · +%d/−%d".printf (mark, item.file, item.additions, item.deletions);
-        var expander = new Gtk.Expander (head);
+        var expander = new Gtk.Expander ("🗕");
+        // заголовок: короткий значок+счётчики и путь с усечением в начале
+        // (виден хвост имени). set_label_widget полностью заменяет надпись
+        // экспандера, поэтому в ней должно быть всё, что мы показываем
+        var title_box = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 6);
+        var badge = new Gtk.Label ("+%d/−%d".printf (item.additions, item.deletions));
+        badge.add_css_class ("chat-diff-badge");
+        title_box.append (badge);
+        var title = new Gtk.Label (item.file);
+        title.ellipsize = Pango.EllipsizeMode.START;
+        title.max_width_chars = 40;
+        title.width_chars = 24;
+        title.xalign = 0;
+        title.hexpand = true;
+        title.add_css_class ("dim-label");
+        title_box.append (title);
+        expander.set_label_widget (title_box);
+
         var content = new Gtk.Box (Gtk.Orientation.VERTICAL, 4);
         var where = new Gtk.Label (item.abs_path != "" ? item.abs_path : item.file);
         where.xalign = 0;
         where.selectable = true;
+        where.ellipsize = Pango.EllipsizeMode.MIDDLE;
+        where.max_width_chars = 90;
+        where.hexpand = true;
         where.add_css_class ("dim-label");
         where.add_css_class ("caption");
         content.append (where);
@@ -418,6 +453,7 @@ public class Iide.OpenCodeChatView : Gtk.Box {
             lbl.selectable = true;
             lbl.ellipsize = Pango.EllipsizeMode.END;
             lbl.max_width_chars = 110;
+            lbl.hexpand = true;
             lbl.add_css_class ("chat-md-code");
             if (line.has_prefix ("+++") || line.has_prefix ("---") || line.has_prefix ("Index:")) {
                 lbl.add_css_class ("chat-diff-head");
@@ -437,6 +473,10 @@ public class Iide.OpenCodeChatView : Gtk.Box {
     private Gtk.Widget make_note_label (string text) {
         var lbl = new Gtk.Label (text);
         lbl.xalign = 0;
+        lbl.wrap = true;
+        lbl.wrap_mode = Pango.WrapMode.WORD_CHAR;
+        lbl.max_width_chars = 90;
+        lbl.hexpand = true;
         lbl.add_css_class ("dim-label");
         lbl.add_css_class ("caption");
         return lbl;
