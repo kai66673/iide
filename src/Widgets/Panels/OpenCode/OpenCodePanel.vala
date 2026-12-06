@@ -679,6 +679,16 @@ public class Iide.OpenCodePanel : BasePanel {
             .opencode-panel .chat-user-external {
                 opacity: 0.75;
             }
+            /* кнопка «открыть файл вызова в редакторе» у tool-карточки */
+            .opencode-panel .chat-tool-open {
+                opacity: 0.55;
+                min-height: 0;
+                min-width: 0;
+                padding: 2px 6px;
+            }
+            .opencode-panel .chat-tool-open:hover {
+                opacity: 1;
+            }
             .opencode-panel .chat-assistant-bubble {
                 background-color: alpha(@card_bg_color, 0.6);
                 border: 1px solid alpha(@card_bg_color, 0.9);

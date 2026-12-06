@@ -437,3 +437,43 @@
       «Steer: … часть … закрыта границей доставки / продолжается ниже пузырька»
 - [ ] Flatpak: общий сервис из песочницы недоступен (ни файл регистрации, ни
       бинарник хоста) — в flatpak работает только dedicated
+
+## M4: IDE-интеграции (начато 06.12.2026)
+
+### Где брать файл вызова (подтверждено живыми данными, v2.4.5)
+
+- История: `GET /api/session/{sid}/message` → у сообщения массив **`content[]`**
+  (не `parts`!), части: `reasoning` / `text` / `tool`. Tool-часть:
+  `{type, id, name, state{status, input, content[], metadata}}`.
+- Пути: у `read` и `edit` аргумент **`input.path`** — уже абсолютный; у patched-
+  вызовов запасной вариант `state.metadata.files[].file` — **относительный**
+  (склейка с корнем проекта); у `apply_patch` — маркеры патча
+  `*** Update File: <path>` (в этой сессии apply_patch не встречался).
+  `shell`/`question`/`subagent` пути не имеют вовсе.
+- Live: `session.tool.called` несёт `data.input` объектом (там и `path`), полный
+  JSON аргументов — только в `session.tool.input.ended` как **`data.text`
+  строкой**; `input.delta` — осколки, для разбора непригодны. В `input_text`
+  у айтема лежит разложенный человекомочитаемый текст, поэтому разбор ведётся
+  по сырому кадру (`ChatToolItem.details`), а не по `input_text`.
+- `read` может указывать на каталог → кнопка только для обычного файла
+  (`query_info("standard::type")` == REGULAR).
+- Проверка на реальном history этой сессии (181 tool-вызов): путь опознан у 74
+  (edit 54/55, read 20/20), shell 104/104 — без пути; все 74 — существующие
+  обычные файлы, т.е. кнопка появится у 41% карточек.
+
+### Реализовано
+
+- [x] **M4.1 клик по tool-call → открыть файл**: `ChatToolItem.file_path`
+      заполняет `resolve_tool_file()` (сырой кадр: `data.input`/`state.input` →
+      `path`/`filePath`/`filename`, затем `metadata.files[].file`, затем
+      маркеры патча, затем `data.text` как JSON аргументов); относительные пути
+      склеиваются с `WindowSession.get_project_root_path ()`. В карточке
+      появляется кнопка «Открыть в редакторе» (`document-open-symbolic`,
+      tooltip — абсолютный путь), клик → `OpenCodeChatModel.open_tool_file()` →
+      `session.document_manager.open_document ()`. Строку не подсвечиваем:
+      `offset` у `read` — это номер строки окна, а не строка правки.
+      Разбор вызывается на `tool.called`/`progress`/`input.ended`/`success`/
+      `failed` и на replay (`OpenCodeHistoryPart.details`)
+- [ ] M4.2: `GET /api/session/{sid}/diff` → diff-просмотр
+- [ ] M4.3: контекстные экшены «Объяснить/Рефакторинг выделение»,
+      «Исправить диагностику» через `DiagnosticsService`

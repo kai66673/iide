@@ -59,6 +59,9 @@ public class Iide.ChatToolItem : Iide.ChatItemBase {
     public string output_text { get; set; default = ""; }  // результат (content[] текстом)
     public string message { get; set; default = ""; }      // сообщение ошибки
     public string details { get; set; default = ""; }      // сырой JSON для отладки
+    // файл, к которому относится вызов (из аргументов/метаданных tool'а) —
+    // по нему работает клик «открыть в редакторе»; "" — файл не опознан
+    public string file_path { get; set; default = ""; }
 
     public void update (string? state, string? details) {
         if (state != null && state != "") {
@@ -443,6 +446,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 tool.input_text = p.input_text;
                 tool.output_text = p.output_text;
                 tool.details = p.details;
+                resolve_tool_file (tool, p.details);
                 add_item (tool);
                 break;
             case "compaction":
@@ -613,6 +617,8 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 var input_full = str_member (data, { "text" });
                 if (input_full != null && input_full != "") {
                     item.input_text = OpenCodeClient.format_input_string (input_full);
+                    // полные аргументы (JSON одной строкой) — здесь опознаём файл
+                    resolve_tool_file (item, raw_source);
                     item.content_changed ();
                 }
             }
@@ -844,6 +850,162 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         }
     }
 
+    // --- M4: файл, к которому относится вызов инструмента ---
+    // Источник — сырой кадр (details): у read/edit/write это input.path,
+    // у apply_patch — metadata.files[].file (относительно корня проекта) или
+    // заголовок патча «*** Update File: …». input_text для разбора непригоден —
+    // он уже разложен в читаемый текст (а в стриминге это ещё и осколки JSON).
+    // Разыменовываем только в открытии: строку не подсвечиваем (offset у read —
+    // номер строки окна, у patched-вызовов его нет вовсе)
+    private void resolve_tool_file (ChatToolItem item, string? raw_json) {
+        if (item.file_path != "") {
+            return;
+        }
+        if (raw_json == null || raw_json == "") {
+            raw_json = item.details;
+        }
+        var obj = parse_json_object (raw_json);
+        if (obj == null) {
+            return;
+        }
+        var data = obj_member (obj, "data");
+        var scope = data != null ? data : obj;
+        Json.Object? input = obj_member (scope, "input");
+        if (input == null) {
+            var st = obj_member (scope, "state");
+            if (st != null) {
+                input = obj_member (st, "input");
+            }
+        }
+        string? path = null;
+        if (input != null) {
+            path = str_member (input, { "path", "filePath", "filepath", "filename" });
+        }
+        if (path == null) {
+            // apply_patch/patch: metadata.files[] — относительные пути проекта
+            Json.Object? meta = obj_member (scope, "metadata");
+            if (meta == null) {
+                var st2 = obj_member (scope, "state");
+                if (st2 != null) {
+                    meta = obj_member (st2, "metadata");
+                }
+            }
+            path = first_file_from_metadata (meta);
+        }
+        if (path == null || path == "") {
+            path = path_from_patch_text (item.input_text);
+        }
+        if (path == null || path == "") {
+            // live-стриминг аргументов: полный JSON приходит только в
+            // input.ended как data.text (текстом) — разбираем его отдельно
+            var args = parse_json_object (str_member (scope, { "text" }) ?? "");
+            if (args != null) {
+                path = str_member (args, { "path", "filePath", "filepath", "filename" });
+            }
+        }
+        if (path == null || path == "") {
+            return;
+        }
+        string abs = path;
+        if (!abs.has_prefix ("/")) {
+            abs = GLib.Path.build_filename (session.get_project_root_path (), abs);
+        }
+        // открывается только обычный файл: read иногда тычет в каталог, а
+        // click по каталогу дал бы ошибку загрузки в логе
+        try {
+            var info = GLib.File.new_for_path (abs).query_info ("standard::type",
+                GLib.FileQueryInfoFlags.NONE, null);
+            if (info == null || info.get_file_type () != GLib.FileType.REGULAR) {
+                return;
+            }
+        } catch (GLib.Error e) {
+            return;
+        }
+        item.file_path = abs;
+    }
+
+    private Json.Object? parse_json_object (string raw) {
+        var parser = new Json.Parser ();
+        try {
+            if (!parser.load_from_data (raw)) {
+                return null;
+            }
+        } catch (Error e) {
+            return null;
+        }
+        var node = parser.get_root ();
+        if (node == null || node.get_node_type () != Json.NodeType.OBJECT) {
+            return null;
+        }
+        return node.get_object ();
+    }
+
+    // metadata.files[] = [{file:"OPENCODE_PLAN.md", patch:"Index: …"}]
+    private string? first_file_from_metadata (Json.Object? meta) {
+        if (meta == null || !meta.has_member ("files")) {
+            return null;
+        }
+        var node = meta.get_member ("files");
+        if (node.get_node_type () != Json.NodeType.ARRAY) {
+            return null;
+        }
+        foreach (var el in node.get_array ().get_elements ()) {
+            if (el.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var o = el.get_object ();
+            var p = str_member (o, { "file", "path" });
+            if (p != null && p != "") {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    // заголовки патча apply_patch: «*** Update File: src/x.vala» (бывает и
+    // *** Add/Delete File); old_string/new_string не содержат таких меток
+    private string? path_from_patch_text (string text) {
+        if (text == "" || !text.contains ("***")) {
+            return null;
+        }
+        foreach (var raw_line in text.split ("\n")) {
+            var line = raw_line.strip ();
+            if (!line.has_prefix ("***")) {
+                continue;
+            }
+            int idx = -1;
+            foreach (var kw in new string[] { "Update File: ", "Add File: ",
+                                             "Delete File: ", "Move File: " }) {
+                idx = line.index_of (kw);
+                if (idx >= 0) {
+                    break;
+                }
+            }
+            if (idx < 0) {
+                continue;
+            }
+            var cand = line.substring (idx + 2).strip ();   // после «: » — путь
+            if (cand != "" && cand != "/dev/null") {
+                return cand;
+            }
+        }
+        return null;
+    }
+
+    // ответ на клик по кнопке «открыть» в карточке tool-call
+    public void open_tool_file (ChatToolItem item) {
+        if (item.file_path == "") {
+            return;
+        }
+        var file = GLib.File.new_for_path (item.file_path);
+        if (!file.query_exists (null)) {
+            logger.info (LOG_DOMAIN, "Файл из tool-call больше недоступен: %s".printf (item.file_path));
+            return;
+        }
+        logger.info (LOG_DOMAIN, "Открыт файл из tool-call: %s".printf (item.file_path));
+        session.document_manager.open_document (file, null);
+    }
+
     // пузырёк, добавленный в момент отправки, переезжает на границу шага —
     // туда, где сообщение действительно увидела модель: всё, что добавилось
     // после пузырька, относится к шагам ДО доставки, значит оно должно быть
@@ -930,6 +1092,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             }
         }
         item.update (state, raw_source);
+        resolve_tool_file (item, raw_source);
         return item;
     }
 

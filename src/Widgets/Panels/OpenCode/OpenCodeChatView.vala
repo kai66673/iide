@@ -347,7 +347,23 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         }
         expander.set_child (content);
 
-        return expander;
+        // M4: клик по файлу вызова — открываем его в редакторе. Кнопка рядом с
+        // экспандером, а не внутри заголовка: клик по заголовку и так тудуш
+        // (раскрытие), два действия на одно нажатие запутали бы
+        if (item.file_path == "") {
+            return expander;
+        }
+        expander.hexpand = true;
+        var row = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 4);
+        row.append (expander);
+        var open_btn = new Gtk.Button.from_icon_name ("document-open-symbolic");
+        open_btn.add_css_class ("flat");
+        open_btn.add_css_class ("chat-tool-open");
+        open_btn.valign = Gtk.Align.CENTER;
+        open_btn.tooltip_text = _("Открыть в редакторе: %s").printf (item.file_path);
+        open_btn.clicked.connect (() => { model.open_tool_file (item); });
+        row.append (open_btn);
+        return row;
     }
 
     private Gtk.Widget make_io_block (string title, string text, bool mono) {
