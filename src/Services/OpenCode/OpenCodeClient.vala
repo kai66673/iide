@@ -92,6 +92,9 @@ public class Iide.OpenCodeHistoryPart : GLib.Object {
     public string input_text { get; set; default = ""; } // аргументы tool из истории
     public string output_text { get; set; default = ""; } // для tool: результат (state.content[])
     public string details { get; set; default = ""; } // сырой JSON part у tool
+    // подпись вложений user-сообщения («📎 foo.vala:10-12») — собирается из
+    // files[].source.uri истории, тем же форматом, что и при живой отправке
+    public string attach { get; set; default = ""; }
     public int64 time_created { get; set; default = 0; }
     public int64 time_start { get; set; default = 0; }   // для reasoning-частей:
     public int64 time_end { get; set; default = 0; }     // длительность размышлений
@@ -877,6 +880,11 @@ public class Iide.OpenCodeClient : GLib.Object {
                 part.msg_id = msg_id;
                 part.time_created = msg_time;
                 part.seq = seq++;
+                // форма files[] в истории (живой GET /api/session/{sid}/message):
+                // {data:<base64>, mime, name, source:{type:"uri", uri:"file:///…?start=N&end=M"}}
+                // — урна с ?start=&end= сервер сохраняет как есть, значит подпись
+                // вложения восстанавливается та же, что и при живой отправке
+                part.attach = attach_labels (history_file_uris (m));
                 parts.add (part);
                 break;
             case "assistant":
@@ -1006,6 +1014,85 @@ public class Iide.OpenCodeClient : GLib.Object {
             return a.seq - b.seq;
         });
         return parts;
+    }
+
+    // files[] user-сообщения в истории: [{data:<base64>, mime, name,
+    // source:{type:"uri", uri:"file:///…?start=N&end=M"}}] (форма подтверждена
+    // живым GET /api/session/{sid}/message). Вложения без source.uri (вставленные
+    // в промпт текстом/байтами) в подписи не показываем: диапазона у них нет
+    private static string[]? history_file_uris (Json.Object msg) {
+        if (!msg.has_member ("files")
+            || msg.get_member ("files").get_node_type () != Json.NodeType.ARRAY) {
+            return null;
+        }
+        var list = new Gee.ArrayList<string> ();
+        foreach (var f in msg.get_member ("files").get_array ().get_elements ()) {
+            if (f.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var fo = f.get_object ();
+            var src = object_member (fo, "source");
+            string? uri = src != null ? string_member (src, "uri") : string_member (fo, "uri");
+            if (uri != null && uri != "") {
+                list.add (uri);
+            }
+        }
+        if (list.is_empty) {
+            return null;
+        }
+        var arr = new string[list.size];
+        for (int i = 0; i < list.size; i++) {
+            arr[i] = list[i];
+        }
+        return arr;
+    }
+
+    // читаемая подпись вложений под пузырьком: file:///…/foo.vala?start=10&end=12
+    // → «📎 foo.vala:10-12» (строки 1-базовые — те же, что в промпте). Одна функция
+    // и на живую отправку (OpenCodeService), и на replay из истории — чтобы подпись
+    // не расходилась после перезагрузки проекта
+    public static string attach_labels (string[]? file_uris) {
+        if (file_uris == null || file_uris.length == 0) {
+            return "";
+        }
+        var labels = new StringBuilder ();
+        foreach (var uri in file_uris) {
+            if (uri == "") {
+                continue;
+            }
+            string path = uri;
+            string range = "";
+            int q = path.index_of ("?");
+            if (q >= 0) {
+                string query = path.substring (q + 1);
+                path = path.substring (0, q);
+                int start = -1;
+                int end = -1;
+                foreach (var kv in query.split ("&")) {
+                    if (kv.has_prefix ("start=")) {
+                        start = int.parse (kv.substring (6));
+                    } else if (kv.has_prefix ("end=")) {
+                        end = int.parse (kv.substring (4));
+                    }
+                }
+                if (start > 0) {
+                    range = end >= start ? ":%d-%d".printf (start, end) : ":%d".printf (start);
+                }
+            }
+            if (path.has_prefix ("file://")) {
+                path = path.substring (7);
+            }
+            string? unescaped = GLib.Uri.unescape_string (path);
+            string name = GLib.Path.get_basename (unescaped != null ? unescaped : path);
+            if (labels.len > 0) {
+                labels.append (", ");
+            }
+            labels.append (name + range);
+        }
+        if (labels.len == 0) {
+            return "";
+        }
+        return "📎 " + labels.str;
     }
 
     private Gee.ArrayList<Json.Node> data_array (Json.Node? root) {

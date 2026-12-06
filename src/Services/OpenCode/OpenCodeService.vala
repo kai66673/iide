@@ -733,48 +733,10 @@ public class Iide.OpenCodeService : GLib.Object {
     // подпись вложений под пузырьком пользователя: file:///…/foo.vala?start=10&end=12
     // → «📎 foo.vala:10-12» (строки 1-базовые — те же, что в промпте). Такую
     // урну сервер принимает и сам читает диапазон с диска (проверено на 2.4.5)
+    // подпись вложений под пузырьком пользователя — общий формат с replay-историей,
+    // сборка в OpenCodeClient.attach_labels (там же разбирается ?start=&end=)
     private string attach_labels (string[]? file_uris) {
-        if (file_uris == null || file_uris.length == 0) {
-            return "";
-        }
-        var labels = new StringBuilder ();
-        foreach (var uri in file_uris) {
-            if (uri == "") {
-                continue;
-            }
-            string path = uri;
-            string range = "";
-            int q = path.index_of ("?");
-            if (q >= 0) {
-                string query = path.substring (q + 1);
-                path = path.substring (0, q);
-                int start = -1;
-                int end = -1;
-                foreach (var kv in query.split ("&")) {
-                    if (kv.has_prefix ("start=")) {
-                        start = int.parse (kv.substring (6));
-                    } else if (kv.has_prefix ("end=")) {
-                        end = int.parse (kv.substring (4));
-                    }
-                }
-                if (start > 0) {
-                    range = end >= start ? ":%d-%d".printf (start, end) : ":%d".printf (start);
-                }
-            }
-            if (path.has_prefix ("file://")) {
-                path = path.substring (7);
-            }
-            string? unescaped = GLib.Uri.unescape_string (path);
-            string name = GLib.Path.get_basename (unescaped != null ? unescaped : path);
-            if (labels.len > 0) {
-                labels.append (", ");
-            }
-            labels.append (name + range);
-        }
-        if (labels.len == 0) {
-            return "";
-        }
-        return "📎 " + labels.str;
+        return OpenCodeClient.attach_labels (file_uris);
     }
 
     public void new_conversation () {

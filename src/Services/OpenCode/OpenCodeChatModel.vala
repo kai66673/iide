@@ -466,7 +466,10 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         foreach (var p in parts) {
             switch (p.role) {
             case "user":
-                add_user_message (p.text, p.msg_id);
+                // attach из истории — та же подпись «📎 foo.vala:10-12», что и при
+                // живой отправке (без неё после перезагрузки проекта вложения у
+                // своих сообщений выглядели бы потерянными)
+                add_user_message (p.text, p.msg_id, p.attach);
                 break;
             case "tool":
                 var tool = new ChatToolItem ();
