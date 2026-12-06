@@ -619,6 +619,53 @@ public class Iide.OpenCodeClient : GLib.Object {
         return result;
     }
 
+    // --- история сессий и summaries ---
+
+    // Один Session.Info из list_sessions/get_session (lenient)
+    private OpenCodeSessionInfo? parse_session (Json.Object o) {
+        var info = new OpenCodeSessionInfo ();
+        info.sid = string_member (o, "id") ?? "";
+        if (info.sid == "") {
+            return null;
+        }
+        info.title = string_member (o, "title") ?? "";
+        info.project_id = string_member (o, "projectID") ?? "";
+        info.agent = string_member (o, "agent") ?? "";
+        var model = object_member (o, "model");
+        if (model != null) {
+            info.model_id = string_member (model, "id") ?? "";
+            info.model_provider = string_member (model, "providerID") ?? "";
+        }
+        var tokens = object_member (o, "tokens");
+        if (tokens != null) {
+            info.tok_input = int64_member (tokens, "input");
+            info.tok_output = int64_member (tokens, "output");
+            info.tok_reasoning = int64_member (tokens, "reasoning");
+            var cache = object_member (tokens, "cache");
+            if (cache != null) {
+                info.tok_cache_read = int64_member (cache, "read");
+                info.tok_cache_write = int64_member (cache, "write");
+            }
+        }
+        var loc = object_member (o, "location");
+        if (loc != null) {
+            info.location_dir = string_member (loc, "directory") ?? "";
+        }
+        var time = object_member (o, "time");
+        if (time != null) {
+            info.time_updated = int64_member (time, "updated");
+            if (info.time_updated == 0) {
+                info.time_updated = int64_member (time, "created");
+            }
+        }
+        var cost_node = o.has_member ("cost") ? o.get_member ("cost") : null;
+        if (cost_node != null &&
+            (cost_node.get_value_type () == typeof (double) || cost_node.get_value_type () == typeof (int64))) {
+            info.cost = cost_node.get_double ();
+        }
+        return info;
+    }
+
     // GET /api/session — список сессий (сервер отдаёт глобальный список,
     // фильтрация по проекту — на уровне сервиса)
     public async Gee.ArrayList<OpenCodeSessionInfo> list_sessions () {
@@ -628,50 +675,26 @@ public class Iide.OpenCodeClient : GLib.Object {
             if (element.get_node_type () != Json.NodeType.OBJECT) {
                 continue;
             }
-            var o = element.get_object ();
-            var info = new OpenCodeSessionInfo ();
-            info.sid = string_member (o, "id") ?? "";
-            if (info.sid == "") {
-                continue;
+            var info = parse_session (element.get_object ());
+            if (info != null) {
+                result.add (info);
             }
-            info.title = string_member (o, "title") ?? "";
-            info.project_id = string_member (o, "projectID") ?? "";
-            info.agent = string_member (o, "agent") ?? "";
-            var model = object_member (o, "model");
-            if (model != null) {
-                info.model_id = string_member (model, "id") ?? "";
-                info.model_provider = string_member (model, "providerID") ?? "";
-            }
-            var tokens = object_member (o, "tokens");
-            if (tokens != null) {
-                info.tok_input = int64_member (tokens, "input");
-                info.tok_output = int64_member (tokens, "output");
-                info.tok_reasoning = int64_member (tokens, "reasoning");
-                var cache = object_member (tokens, "cache");
-                if (cache != null) {
-                    info.tok_cache_read = int64_member (cache, "read");
-                    info.tok_cache_write = int64_member (cache, "write");
-                }
-            }
-            var loc = object_member (o, "location");
-            if (loc != null) {
-                info.location_dir = string_member (loc, "directory") ?? "";
-            }
-            var time = object_member (o, "time");
-            if (time != null) {
-                info.time_updated = int64_member (time, "updated");
-                if (info.time_updated == 0) {
-                    info.time_updated = int64_member (time, "created");
-                }
-            }
-            var cost_node = o.has_member ("cost") ? o.get_member ("cost") : null;
-            if (cost_node != null &&
-                (cost_node.get_value_type () == typeof (double) || cost_node.get_value_type () == typeof (int64))) {
-                info.cost = cost_node.get_double ();
-            }
-            result.add (info);
         }
         return result;
+    }
+
+    // GET /api/session/{sid} — актуальный Session.Info (agent — авторитетный
+    // режим сессии: TUI-переключение Plan/Build может не давать события)
+    public async OpenCodeSessionInfo? get_session (string session_id) {
+        var root = yield request_json ("GET", "/api/session/" + session_id, null);
+        if (root == null || root.get_node_type () != Json.NodeType.OBJECT) {
+            return null;
+        }
+        var data = root.get_object ().get_member ("data");
+        if (data == null || data.get_node_type () != Json.NodeType.OBJECT) {
+            return null;
+        }
+        return parse_session (data.get_object ());
     }
 
     // GET /api/session/{sid}/message — история сообщений, разложенная в

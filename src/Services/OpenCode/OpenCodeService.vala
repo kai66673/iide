@@ -193,6 +193,11 @@ public class Iide.OpenCodeService : GLib.Object {
                 if (xsid == "" || xsid == current_session_id) {
                     set_state (OpenCodeState.BUSY);
                 }
+                // TUI-переключение режима (Tab Plan|Build) живёт у TUI в клиенте
+                // до исполнения: POST /agent он не шлёт, события нет. На старте
+                // исполнения сверяемся с авторитетным session.agent сервера
+                refresh_session_agent.begin (
+                    xsid != "" ? xsid : current_session_id);
                 break;
             case "session.execution.succeeded":
             case "session.execution.failed":
@@ -684,6 +689,25 @@ public class Iide.OpenCodeService : GLib.Object {
         }
         logger.info (LOG_DOMAIN, "Режимы (primary): %s".printf (string.joinv (", ", ids.to_array ())));
         agents_changed ();
+    }
+
+    // сверка режима просматриваемой сессии с серверным session.agent —
+    // внешний переключатель (TUI Tab) может не порождать session.agent.selected;
+    // вызывается на execution.started и молча сходится к авторитетному значению
+    private async void refresh_session_agent (string sid) {
+        if (sid == "" || sid != current_session_id || !client.has_endpoint) {
+            return;
+        }
+        var info = yield client.get_session (sid);
+        if (info == null || sid != current_session_id) {
+            return;
+        }
+        if (info.agent != "" && info.agent != current_agent) {
+            logger.info (LOG_DOMAIN, "Режим сверен с сервером: %s → %s (внешняя смена агента)".printf (
+                current_agent, info.agent));
+            current_agent = info.agent;
+            agents_changed ();
+        }
     }
 
     public async void set_agent (string agent_id) {

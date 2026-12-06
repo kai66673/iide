@@ -366,6 +366,14 @@
 - [x] Живой harness (одиночный запуск, вне main-приложения): discovery→READY,
       глобальный список сессий (TUI-сессия «mc» видна), создание сессии с
       location, SSE-события до `session.execution.succeeded`, удаление — ок
+- [x] Синхронизация режима извне: TUI-переключатель Plan|Build живёт у TUI
+      в клиенте до исполнения — POST `/agent` не шлёт, `session.agent.selected`
+      (единственный ивент режима) генерирует только сам POST. До next prompt
+      сессия реально не переключена (GET /api/session/{sid} → agent прежний).
+      Фикс — сверка на `execution.started`: `OpenCodeClient.get_session()`
+      (новый, парсер Session.Info вынесен из list_sessions) + `refresh_session_agent`
+      в сервисе: молча приводим current_agent к авторитетному session.agent.
+      Проверено: у живой TUI-сессии agent меняется plan→build без наших POST
 - [ ] M3.3 (полировка): пометки «из другой сессии/клиента» на `session.inbox.*`
       и permission-карточки для сессий, поднятых не из iide; индикатор версии
       общего сервиса в шапке
