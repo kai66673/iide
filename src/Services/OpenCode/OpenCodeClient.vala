@@ -714,16 +714,55 @@ public class Iide.OpenCodeClient : GLib.Object {
     }
 
     // GET /api/session/{sid}/message — история сообщений, разложенная в
-    // плоский список частей в хронологическом порядке
+    // плоский список частей в хронологическом порядке.
+    // Пагинация (проверено на v2.4.5): по умолчанию эндпоинт отдаёт лишь
+    // 50 сообщений (предел параметра limit — 200), страница идёт «новые
+    // первыми», за старыми страницами — cursor.previous. Без обхода страниц
+    // длинные сессии в чате обрезаются до последних ~50 сообщений.
     public async Gee.ArrayList<OpenCodeHistoryPart> list_messages (string session_id) {
-        var parts = new Gee.ArrayList<OpenCodeHistoryPart> ();
-        var root = yield request_json ("GET", "/api/session/" + session_id + "/message", null);
-        int seq = 0;
-        foreach (var element in data_array (root)) {
-            if (element.get_node_type () != Json.NodeType.OBJECT) {
-                continue;
+        var msgs = new Gee.ArrayList<Json.Object> ();
+        var seen = new Gee.HashSet<string> ();
+        string? cursor = null;
+        for (int page = 0; page < 10; page++) {
+            var path = "/api/session/" + session_id + "/message?limit=200";
+            if (cursor != null) {
+                path += "&cursor=" + cursor;
             }
-            var m = element.get_object ();
+            var root = yield request_json ("GET", path, null);
+            if (root == null || root.get_node_type () != Json.NodeType.OBJECT) {
+                break;
+            }
+            var robj = root.get_object ();
+            int got = 0;
+            foreach (var element in data_array (root)) {
+                if (element.get_node_type () != Json.NodeType.OBJECT) {
+                    continue;
+                }
+                var m = element.get_object ();
+                var mid = string_member (m, "id") ?? "";
+                if (mid != "" && seen.contains (mid)) {
+                    continue; // overlap страниц не ждём, но на всякий случай
+                }
+                if (mid != "") {
+                    seen.add (mid);
+                }
+                msgs.add (m);
+                got++;
+            }
+            var cnode = robj.has_member ("cursor") ? robj.get_member ("cursor") : null;
+            var cobj = (cnode != null && cnode.get_node_type () == Json.NodeType.OBJECT)
+                       ? cnode.get_object () : null;
+            string? prev = cobj != null ? string_member (cobj, "previous") : null;
+            if (got == 0 || prev == null || prev == "") {
+                break;
+            }
+            cursor = prev;
+        }
+        // страница приходит «новые первыми», а parts нужны в хронологии
+        var parts = new Gee.ArrayList<OpenCodeHistoryPart> ();
+        int seq = 0;
+        for (int idx = (int) msgs.size - 1; idx >= 0; idx--) {
+            var m = msgs[idx];
             var msg_type = string_member (m, "type") ?? "";
             var msg_id = string_member (m, "id") ?? "";
             // модель сообщения: assistant несёт model{providerID,id} (проверено в дампах)
