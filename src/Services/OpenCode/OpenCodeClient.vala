@@ -253,19 +253,35 @@ public class Iide.OpenCodeClient : GLib.Object {
         return walk_string (root, { "data", "id" });
     }
 
-    // Тело промпта v2: {"text": "..."} (v1-формат с parts больше не принимается)
-    public async bool send_prompt (string session_id, string text) {
+    // Тело промпта v2: {"text": "..."} (v1-формат с parts больше не принимается).
+    // message_id — опциональный клиентский идемпотентный id: сервер создаёт
+    // user-сообщение с ним же и эхо-событие session.inbox.enqueued несёт
+    // inboxID == этот id (проверено curl) — по нему ChatModel не дублирует
+    // собственное сообщение и различает внешние (TUI/CLI).
+    // Возвращает id сообщения (или переданный, или серверный) либо null при ошибке.
+    public async string? send_prompt (string session_id, string text, string? message_id = null) {
         var builder = new Json.Builder ();
         builder.begin_object ();
         builder.set_member_name ("text");
         builder.add_string_value (text);
+        if (message_id != null && message_id != "") {
+            builder.set_member_name ("id");
+            builder.add_string_value (message_id);
+        }
         builder.end_object ();
         var generator = new Json.Generator ();
         generator.root = builder.get_root ();
         var body = generator.to_data (null);
 
         var root = yield request_json ("POST", "/api/session/" + session_id + "/prompt", body);
-        return root != null;
+        if (root == null) {
+            return null;
+        }
+        var sid_ret = walk_string (root, { "data", "id" });
+        if (sid_ret != null && sid_ret != "") {
+            return sid_ret;
+        }
+        return (message_id != null && message_id != "") ? message_id : "";
     }
 
     public async bool interrupt_session (string session_id) {

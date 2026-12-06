@@ -450,9 +450,14 @@ public class Iide.OpenCodeService : GLib.Object {
             adopt_project_hint ();
             reset_context_stats ();
         }
-        chat_model.add_user_message (trimmed);
+        // идемпотентный id сообщения генерируем сами: сервер создаёт user-сообщение
+        // с ним же, и эхо session.inbox.enqueued несёт inboxID == этот id — так
+        // ChatModel отличает наше сообщение от внешних (TUI/CLI) и не дублирует
+        string msg_id = make_msg_id ();
+        chat_model.add_user_message (trimmed, msg_id);
         set_state (OpenCodeState.BUSY);
-        bool ok = yield client.send_prompt (current_session_id, trimmed);
+        string? sent_id = yield client.send_prompt (current_session_id, trimmed, msg_id);
+        bool ok = sent_id != null;
         if (!ok) {
             // ID мог достаться от прежнего запуска opencode (сессии хранятся в
             // глобальном стораже) или оказаться валидным для другого сервера —
@@ -464,7 +469,8 @@ public class Iide.OpenCodeService : GLib.Object {
                 chat_model.attach_session (fresh_sid);
                 persist_session ();
                 adopt_project_hint ();
-                ok = yield client.send_prompt (fresh_sid, trimmed);
+                sent_id = yield client.send_prompt (fresh_sid, trimmed, msg_id);
+                ok = sent_id != null;
             }
         }
         if (!ok) {
@@ -473,6 +479,17 @@ public class Iide.OpenCodeService : GLib.Object {
             }
             chat_model.add_note (_("Не удалось отправить сообщение"));
         }
+    }
+
+    // клиентский id сообщения в стиле серверных (msg_<hex14><hex10>): сервер
+    // принимает свой id в теле prompt и использует его же в inboxID эха
+    private string make_msg_id () {
+        var ms = (uint64) (GLib.get_real_time () / 1000);
+        var rand = new StringBuilder ();
+        for (int i = 0; i < 5; i++) {
+            rand.append_printf ("%02x", (uint) GLib.Random.int_range (0, 256));
+        }
+        return "msg_%014llx%s".printf (ms, rand.str);
     }
 
     public void new_conversation () {

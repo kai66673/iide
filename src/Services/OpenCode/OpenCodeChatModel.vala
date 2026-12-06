@@ -318,6 +318,10 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     private weak ChatUsageItem? current_usage = null;
 
     private Gee.HashMap<string, ChatToolItem> tool_items;
+    // показанные user-сообщения сессии по id: свои промпты регистрируются ДО
+    // отправки (id генерируется клиентом), серверное эхо session.inbox.enqueued
+    // с тем же inboxID пропускается, внешние (TUI/CLI) — добавляются
+    private Gee.HashSet<string> user_msg_ids;
     private uint refresh_source_id = 0;
 
     public OpenCodeChatModel (WindowSession session) {
@@ -325,6 +329,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         this.logger = session.logger_service;
         this.items = new GLib.ListStore (typeof (ChatItemBase));
         this.tool_items = new Gee.HashMap<string, ChatToolItem> ();
+        this.user_msg_ids = new Gee.HashSet<string> ();
     }
 
     public void attach_session (string sid) {
@@ -334,14 +339,43 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     public void new_conversation () {
         items.remove_all ();
         tool_items.clear ();
+        user_msg_ids.clear ();
         current_text = null;
         current_reasoning = null;
         current_status = null;
         current_usage = null;
     }
 
-    public void add_user_message (string text) {
+    public void add_user_message (string text, string? msg_id = null) {
+        if (msg_id != null && msg_id != "") {
+            user_msg_ids.add (msg_id);
+        }
         add_item (new ChatUserItem (text));
+    }
+
+    // session.inbox.enqueued: item.type == "user", text в item.payload.text.
+    // Своё эхо (inboxID уже зарегистрирован) пропускаем, внешнее (TUI/CLI) —
+    // показываем тем же пузырьком; повтор с тем же inboxID тоже исключаем
+    private void add_inbox_user_message (Json.Object? data) {
+        if (data == null) {
+            return;
+        }
+        string inbox_id = str_member (data, { "inboxID" }) ?? "";
+        var item = obj_member (data, "item");
+        if (item == null || str_member (item, { "type" }) != "user") {
+            return;
+        }
+        var payload = obj_member (item, "payload");
+        string text = str_member (payload, { "text" }) ?? "";
+        if (inbox_id != "" && user_msg_ids.contains (inbox_id)) {
+            return;
+        }
+        if (inbox_id != "") {
+            user_msg_ids.add (inbox_id);
+        }
+        if (text != "") {
+            add_item (new ChatUserItem (text));
+        }
     }
 
     // Заполнение списка разложенной историей из REST (см. OpenCodeClient.list_messages)
@@ -350,7 +384,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         foreach (var p in parts) {
             switch (p.role) {
             case "user":
-                add_item (new ChatUserItem (p.text));
+                add_user_message (p.text, p.msg_id);
                 break;
             case "tool":
                 var tool = new ChatToolItem ();
@@ -431,6 +465,9 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         case "session.execution.interrupted":
             close_open_items ();
             finish_status (_("Прервано"));
+            break;
+        case "session.inbox.enqueued":
+            add_inbox_user_message (data);
             break;
         case "session.text.started":
             var assistant = new ChatTextItem ();
@@ -539,6 +576,15 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             }
         }
         return null;
+    }
+
+    private Json.Object? obj_member (Json.Object? obj, string key) {
+        if (obj == null || !obj.has_member (key)) {
+            return null;
+        }
+        var node = obj.get_member (key);
+        return (node != null && node.get_node_type () == Json.NodeType.OBJECT)
+               ? node.get_object () : null;
     }
 
     private string str_list_member (Json.Object? obj, string key) {
