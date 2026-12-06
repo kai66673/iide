@@ -375,6 +375,16 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     private bool replaying = false;
     private string current_text_key = "";
     private string current_reasoning_key = "";
+    // хвост незакрытой части, подхваченный из истории при входе в сессию с идущим
+    // обменом: живые дельты обязаны попасть в ТОТ ЖЕ блок, иначе ответ рвётся пополам
+    private ChatTextItem? tail_text = null;
+    private string tail_text_msg = "";
+    private ChatReasoningItem? tail_reasoning = null;
+    private string tail_reasoning_msg = "";
+    // сообщение, по которому обмен не закрыт и подхвачен из истории (пусто, если
+    // такого нет или его уже закрыли) — нужно сервису, чтобы дорисовать финал,
+    // если событие окончания прошло мимо (мы ещё не смотрели эту сессию)
+    private string inflight_msg = "";
     private uint refresh_source_id = 0;
 
     public OpenCodeChatModel (WindowSession session) {
@@ -411,6 +421,11 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         current_reasoning = null;
         current_status = null;
         current_usage = null;
+        tail_text = null;
+        tail_text_msg = "";
+        tail_reasoning = null;
+        tail_reasoning_msg = "";
+        inflight_msg = "";
     }
 
     // «Новый диалог»: чат пустой и своей сессии ещё нет. session_id обязан
@@ -474,7 +489,13 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     public void replay (Gee.ArrayList<OpenCodeHistoryPart> parts) {
         reset_chat_state ();
         replaying = true;
+        // сообщение, обмен по которому сервер ещё не закрыл (часть с in_flight) —
+        // по нему потом закрываем залипший спиннер, если окончание пришло мимо
+        string inflight_mid = "";
         foreach (var p in parts) {
+            if (p.in_flight) {
+                inflight_mid = p.msg_id;
+            }
             switch (p.role) {
             case "user":
                 // attach из истории — та же подпись «📎 foo.vala:10-12», что и при
@@ -491,6 +512,19 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 tool.details = p.details;
                 resolve_tool_file (tool, p.details);
                 add_item (tool);
+                // вызов ещё не завершён (замер: state=running, time без completed) —
+                // регистрируем карточку по callID, чтобы живые события того же
+                // вызова обновили её, а не создали вторую
+                if (p.in_flight && p.call_id != "") {
+                    tool.call_id = p.call_id;
+                    tool_items.set (p.call_id, tool);
+                    logger.debug (LOG_DOMAIN, "Replay: незакрытый вызов %s подхвачен карточкой"
+                        .printf (p.call_id));
+                }
+                break;
+            case "open":
+                // метка «обмен по сообщению ещё не закрыт, частей в истории нет» —
+                // в чате не отображается, но по ней ставится спиннер и заметка
                 break;
             case "compaction":
                 // исторический след компакции — иначе вслепую не узнать,
@@ -502,6 +536,15 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 break;
             default:
                 if (p.is_reasoning) {
+                    if (p.text.strip () == "" && !p.in_flight) {
+                        // пустая reasoning-часть в истории — частый случай: сервер
+                        // дописывает её текст только по закрытии части (замер mid-run:
+                        // 0 символов при 569 дельтах). Пустая закрытая карточка
+                        // «Thinking» ничего не показывает, поэтому её не заводим.
+                        // Незакрытую пустую оставляем: это текущее размышление, его
+                        // хвост подхватят живые дельты (adopt_inflight_reasoning)
+                        break;
+                    }
                     var r = new ChatReasoningItem ();
                     r.running = false;
                     r.text = p.text;
@@ -509,17 +552,95 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                         r.duration_ms = p.time_end - p.time_start;
                     }
                     add_item (r);
+                    if (p.in_flight) {
+                        adopt_inflight_reasoning (r, p);
+                    }
                     break;
                 }
                 var item = new ChatTextItem ();
                 item.text = p.text;
                 add_item (item);
+                if (p.in_flight) {
+                    adopt_inflight_text (item, p);
+                }
                 break;
             }
+        }
+        if (inflight_mid != "") {
+            // обмен по последнему сообщению ещё не закрыт: чат обязан выглядеть как
+            // живой — занятость для steer-пузырьков, спиннер «Выполняется…» и
+            // честная заметка о том, что часть размышлений восстановить нельзя
+            exec_running = true;
+            inflight_msg = inflight_mid;
+            add_note (_("⏳ В сессии идёт обмен: показан ответ, уже сохранённый сервером. Размышления текущей части сервер дописывает только по её закрытии, поэтому до момента входа они не видны."));
+            var status = new ChatStatusItem (_("Выполняется…"));
+            current_status = status;
+            add_item (status);
+            logger.info (LOG_DOMAIN, "Replay: обмен не закрыт (%s), хвост подхвачен (text=%s reasoning=%s)".printf(
+                inflight_mid,
+                tail_text != null ? tail_text_msg : "-", tail_reasoning != null ? tail_reasoning_msg : "-"));
         }
         logger.info (LOG_DOMAIN, "История подгружена: частей %d, сессия %s".printf (parts.size, session_id));
         replaying = false;
         history_replaced ();
+    }
+
+    // Вход в сессию с незакрытым сообщением: хвост истории становится целью живых
+    // дельт. Живой ключ части — пара (assistantMessageID, ordinal); в истории
+    // ordinal у частей НЕ отдаётся (ключи part: text/type и native/text/time/type),
+    // но по замеру всего живого захвата у ассистентского сообщения не бывает больше
+    // одной текстовой и одной размышительной части и обе идут с ordinal 0
+    // (803 reasoning + 117 text стартов, сообщений с >1 частью одного вида — 0).
+    // Значит ключ восстанавливается однозначно: "<msgID>:0".
+    private void adopt_inflight_text (ChatTextItem item, OpenCodeHistoryPart p) {
+        tail_text = item;
+        tail_text_msg = p.msg_id;
+        if (p.msg_id != "") {
+            text_parts[p.msg_id + ":0"] = item;
+        }
+        current_text = item;
+        current_text_key = p.msg_id != "" ? p.msg_id + ":0" : "";
+    }
+
+    private void adopt_inflight_reasoning (ChatReasoningItem item, OpenCodeHistoryPart p) {
+        tail_reasoning = item;
+        tail_reasoning_msg = p.msg_id;
+        // часть пишется прямо сейчас — иначе карточка размышлений закроется раньше
+        // времени и потеряет спиннер
+        item.running = true;
+        if (p.msg_id != "") {
+            reasoning_parts[p.msg_id + ":0"] = item;
+        }
+        current_reasoning = item;
+        current_reasoning_key = p.msg_id != "" ? p.msg_id + ":0" : "";
+        // длительность считаем от начала части, а не от момента входа в сессию
+        if (p.time_start > 0) {
+            int64 elapsed_us = (GLib.get_real_time () / 1000 - p.time_start) * 1000;
+            if (elapsed_us > 0) {
+                reasoning_started_us = GLib.get_monotonic_time () - elapsed_us;
+            }
+        }
+    }
+
+    public string get_inflight_msg () {
+        return inflight_msg;
+    }
+
+    // Сервис перепроверил историю и сказал, что обмен по подхваченному сообщению
+    // уже закрыт, а мы его окончания не увидели (событие пришло, когда сессию
+    // ещё не смотрели) — дорисовываем финал, иначе спиннер залипнет
+    public void settle_finished_inflight () {
+        if (inflight_msg == "") {
+            return;
+        }
+        logger.info (LOG_DOMAIN, "Replay: обмен %s уже закрыт сервером, спиннер закрыт".printf(
+            inflight_msg));
+        inflight_msg = "";
+        exec_running = false;
+        pending_bubbles.clear ();
+        split_parts.clear ();
+        close_open_items ();
+        finish_status (_("Готово"));
     }
 
     public void add_note (string text) {
@@ -555,6 +676,15 @@ public class Iide.OpenCodeChatModel : GLib.Object {
 
         switch (type) {
         case "session.execution.started":
+            if (inflight_msg != "") {
+                // мы вошли в середину обмена, а окончание прежнего шага пришло мимо
+                // (сессию ещё не смотрели): новый started означает, что прежний шаг
+                // уже закрыт — иначе спиннер «Выполняется…» остался бы навсегда
+                finish_status (_("Готово"));
+                logger.info (LOG_DOMAIN, "Replay: прежний обмен %s закрыт стартом нового шага"
+                    .printf (inflight_msg));
+                inflight_msg = "";
+            }
             exec_running = true;
             close_open_items ();
             current_text = null;
@@ -568,6 +698,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             break;
         case "session.execution.succeeded":
             exec_running = false;
+            inflight_msg = "";
             pending_bubbles.clear ();
             split_parts.clear ();
             close_open_items ();
@@ -575,6 +706,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             break;
         case "session.execution.failed":
             exec_running = false;
+            inflight_msg = "";
             pending_bubbles.clear ();
             split_parts.clear ();
             close_open_items ();
@@ -582,6 +714,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             break;
         case "session.execution.interrupted":
             exec_running = false;
+            inflight_msg = "";
             pending_bubbles.clear ();
             split_parts.clear ();
             close_open_items ();
@@ -594,10 +727,19 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             settle_bubble (str_member (data, { "inboxID" }) ?? "");
             break;
         case "session.text.started": {
-            var assistant = new ChatTextItem ();
+            // если под этой же ключевой парой уже стоит блок из истории (вход в
+            // середину обмена), повторный started не плодит второй блок — живой
+            // текст продолжает тот же блок
+            string sk = part_key (data);
+            var assistant = (sk != "") ? text_parts.get (sk) : null;
+            if (assistant == null) {
+                assistant = new ChatTextItem ();
+                add_item (assistant);
+            } else {
+                logger.debug (LOG_DOMAIN, "Склейка: started части %s принят тем же блоком истории".printf (sk));
+            }
             current_text = assistant;
-            current_text_key = part_key (data);
-            add_item (assistant);
+            current_text_key = sk;
             if (current_text_key != "") {
                 text_parts[current_text_key] = assistant;
             }
@@ -621,11 +763,18 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             break;
         }
         case "session.reasoning.started": {
-            var reasoning = new ChatReasoningItem ();
+            string sk = part_key (data);
+            var reasoning = (sk != "") ? reasoning_parts.get (sk) : null;
+            if (reasoning == null) {
+                reasoning = new ChatReasoningItem ();
+                add_item (reasoning);
+                reasoning_started_us = GLib.get_monotonic_time ();
+            } else {
+                reasoning.running = true;
+                logger.debug (LOG_DOMAIN, "Склейка: started части размышлений %s принят той же карточкой".printf (sk));
+            }
             current_reasoning = reasoning;
-            current_reasoning_key = part_key (data);
-            reasoning_started_us = GLib.get_monotonic_time ();
-            add_item (reasoning);
+            current_reasoning_key = sk;
             if (current_reasoning_key != "") {
                 reasoning_parts[current_reasoning_key] = reasoning;
             }
@@ -789,6 +938,12 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             }
             current_reasoning.content_changed ();
         }
+        // подхваченный из истории хвост больше не нужен: на старте/конце обмена
+        // он либо уже закрыт событием .ended, либо вообще не относился к живому шагу
+        tail_text = null;
+        tail_text_msg = "";
+        tail_reasoning = null;
+        tail_reasoning_msg = "";
     }
 
     // дельта размышлений — в айтем своей части (assistantMessageID:ordinal),

@@ -92,6 +92,7 @@ public class Iide.OpenCodeHistoryPart : GLib.Object {
     public string input_text { get; set; default = ""; } // аргументы tool из истории
     public string output_text { get; set; default = ""; } // для tool: результат (state.content[])
     public string details { get; set; default = ""; } // сырой JSON part у tool
+    public string call_id { get; set; default = ""; } // tool id из истории (= callID в SSE)
     // подпись вложений user-сообщения («📎 foo.vala:10-12») — собирается из
     // files[].source.uri истории, тем же форматом, что и при живой отправке
     public string attach { get; set; default = ""; }
@@ -99,6 +100,11 @@ public class Iide.OpenCodeHistoryPart : GLib.Object {
     public int64 time_start { get; set; default = 0; }   // для reasoning-частей:
     public int64 time_end { get; set; default = 0; }     // длительность размышлений
     public int seq { get; set; default = 0; }         // исходный порядок при тайт-стивах
+    // часть принадлежит ассистентскому сообщению, у которого time.completed ещё
+    // не выставлен, т.е. обмен идёт прямо сейчас (замер mid-run: completed=null,
+    // text подкладывается по мере стриминга, reasoning — пустой до ended).
+    // По этому флагу replay понимает, какой хвост подхватывать живым дельтам
+    public bool in_flight { get; set; default = false; }
 }
 
 // Незакрытый permission-запрос из GET /api/session/{sid}/permission
@@ -893,9 +899,14 @@ public class Iide.OpenCodeClient : GLib.Object {
                 }
             }
             int64 msg_time = 0;
+            int64 msg_completed = 0;
             var time = object_member (m, "time");
             if (time != null) {
                 msg_time = int64_member (time, "created");
+                msg_completed = int64_member (time, "completed");
+                if (msg_completed == 0) {
+                    msg_completed = int64_member (time, "end");
+                }
             }
             switch (msg_type) {
             case "user":
@@ -916,6 +927,9 @@ public class Iide.OpenCodeClient : GLib.Object {
                 var content = m.has_member ("content") ? m.get_member ("content") : null;
                 // content может быть массивом частей (проверено: reasoning/text)
                 if (content != null && content.get_node_type () == Json.NodeType.ARRAY) {
+                    // части этого сообщения идут подряд — отметим незакрытой только
+                    // последнюю (см. пояснение после цикла)
+                    int first_part = parts.size;
                     foreach (var p in content.get_array ().get_elements ()) {
                         if (p.get_node_type () != Json.NodeType.OBJECT) {
                             continue;
@@ -924,6 +938,11 @@ public class Iide.OpenCodeClient : GLib.Object {
                         var kind = string_member (po, "type") ?? "";
                         var hp = new OpenCodeHistoryPart ();
                         hp.msg_id = msg_id;
+                        // незакрытой помечаем только ПОСЛЕДНЮЮ часть сообщения, у
+                        // которого time.completed ещё не выставлен (замер mid-run):
+                        // части server дописывает по порядку, поэтому незакрытой может
+                        // быть только последняя, а все предыдущие уже закрыты
+                        hp.in_flight = false;
                         hp.model_provider = msg_provider;
                         hp.model_id = msg_model;
                         hp.tok_input = m_tok_in;
@@ -965,6 +984,10 @@ public class Iide.OpenCodeClient : GLib.Object {
                                 // time,state{status,input,content[],metadata}}
                                 hp.role = "tool";
                                 hp.title = string_member (po, "name") ?? kind;
+                                // id вызова из истории (= callID в SSE) — нужен, чтобы при
+                                // входе в исполняющуюся сессию живые события того же
+                                // вызова обновили ЭТУ карточку, а не создали вторую
+                                hp.call_id = string_member (po, "id") ?? "";
                                 var state_node = po.has_member ("state") ? po.get_member ("state") : null;
                                 if (state_node != null && state_node.get_node_type () == Json.NodeType.VALUE) {
                                     hp.state = state_node.get_value_type () == typeof (string)
@@ -1002,6 +1025,21 @@ public class Iide.OpenCodeClient : GLib.Object {
                             }
                             break;
                         }
+                    }
+                    if (msg_completed == 0 && parts.size > first_part) {
+                        parts[parts.size - 1].in_flight = true;
+                    } else if (msg_completed == 0) {
+                        // обмен идёт, а частей в истории у сообщения ещё нет (модель
+                        // сейчас размышляет: замер mid-run — reasoning пустой до
+                        // закрытия части). Без метки чат не понял бы, что сессия
+                        // занята, и не показал бы ни спиннер, ни заметку
+                        var op = new OpenCodeHistoryPart ();
+                        op.role = "open";
+                        op.msg_id = msg_id;
+                        op.time_created = msg_time;
+                        op.seq = seq++;
+                        op.in_flight = true;
+                        parts.add (op);
                     }
                 }
                 break;

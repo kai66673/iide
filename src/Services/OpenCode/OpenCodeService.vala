@@ -864,34 +864,15 @@ public class Iide.OpenCodeService : GLib.Object {
         if (sid == "") {
             return false;
         }
-        // formerly: отказ при любом BUSY — из-за этого переключение «умирало»,
-        // если событие окончания выполнения потерялось. Теперь отказ только для
-        // той сессии, в которой прямо сейчас идёт обмен.
+        // Раньше вход в сессию с идущим обменом был запрещён (кроме случаев
+        // «ждёт ответа» и компакции): replay терял незакрытую часть ответа.
+        // По решению юзера (06.12) вход разрешён, а незакрытые части подхватывает
+        // replay (adopt_inflight_text/reasoning) — живой хвост продолжает тот же
+        // блок. Размышления незакрытой части при этом всё равно не видны: сервер
+        // дописывает их только по закрытии (замер mid-run: reasoning пустой при
+        // 569 пришедших дельтах) — об этом пишет заметка из replay.
         if (running_session_id != "" && running_session_id == sid) {
-            // Исключение: сессия может быть «в работе» и не завершаться потому,
-            // что ждёт ответа пользователя (карточка permission или форма).
-            // В такую сессию заходить как раз обязательно — иначе карточку
-            // негде закрыть и сессия зависнет навсегда.
-            // Второе исключение — идущая компакция: закрывать там нечего, но
-            // и смотреть её не запрещено, а запрещать вход было бы заметно
-            // (компакция на больших сессиях длится минутами).
-            bool allow_enter = compacting.contains (sid);
-            if (!allow_enter) {
-                bool awaiting_input = false;
-                var pending_perms = yield client.list_permissions (sid);
-                if (!pending_perms.is_empty) {
-                    awaiting_input = true;
-                } else {
-                    var pending_forms = yield client.list_forms (sid);
-                    awaiting_input = !pending_forms.is_empty;
-                }
-                allow_enter = awaiting_input;
-            }
-            if (!allow_enter) {
-                chat_model.add_note (_("В этой сессии сейчас выполняется обмен — дождись его окончания"));
-                return false;
-            }
-            logger.info (LOG_DOMAIN, "Разрешён вход в занятую сессию: %s".printf (sid));
+            logger.info (LOG_DOMAIN, "Вход в сессию с идущим обменом: %s".printf (sid));
         }
         if (!yield ensure_running ()) {
             chat_model.add_note (_("Сервер OpenCode недоступен"));
@@ -925,12 +906,49 @@ public class Iide.OpenCodeService : GLib.Object {
         // состояние отражает просматриваемую сессию: если выполнение открыто
         // для неё — BUSY, иначе CONNECTED (running_session_id может указывать
         // на фоновую сессию — в этом случае BUSY показывать не за что)
-        if (running_session_id == sid) {
+        // Подхваченный из истории незакрытый обмен тоже даёт BUSY: мы могли не
+        // видеть его старт, потому что сессию только что открыли
+        if (running_session_id == sid || chat_model.get_inflight_msg () != "") {
             set_state (OpenCodeState.BUSY);
+            if (chat_model.get_inflight_msg () != "") {
+                // обмен вполне мог закрыться ровно пока мы читали историю — его
+                // событие окончилось, когда сессию ещё не смотрели. Без
+                // перепроверки спиннер и BUSY залипнут до следующего переключения
+                string mid = chat_model.get_inflight_msg ();
+                Timeout.add (2500, () => {
+                    settle_inflight_check.begin (sid, mid);
+                    return Source.REMOVE;
+                });
+            }
         } else if (_state == OpenCodeState.BUSY) {
             set_state (OpenCodeState.CONNECTED);
         }
         return true;
+    }
+
+    // Перепроверка по истории: подхваченный при входе обмен уже закрыт сервером?
+    private async void settle_inflight_check (string sid, string msg_id) {
+        if (current_session_id != sid || chat_model.get_inflight_msg () != msg_id) {
+            return;
+        }
+        var parts = yield client.list_messages (sid);
+        bool open = false;
+        bool seen = false;
+        foreach (var p in parts) {
+            if (p.msg_id == msg_id) {
+                seen = true;
+                if (p.in_flight) {
+                    open = true;
+                }
+            }
+        }
+        if (!seen || open) {
+            return;   // обмен ещё идёт — его закроет живое событие
+        }
+        chat_model.settle_finished_inflight ();
+        if (running_session_id != sid && _state == OpenCodeState.BUSY) {
+            set_state (OpenCodeState.CONNECTED);
+        }
     }
 
     private void set_session_title (string title) {
