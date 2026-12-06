@@ -474,6 +474,31 @@
       `offset` у `read` — это номер строки окна, а не строка правки.
       Разбор вызывается на `tool.called`/`progress`/`input.ended`/`success`/
       `failed` и на replay (`OpenCodeHistoryPart.details`)
-- [ ] M4.2: `GET /api/session/{sid}/diff` → diff-просмотр
+- [x] **контракт diff-эндпоинта (проверено живым harness'ом 06.12, v2.4.5)**:
+      `GET /api/session/{sid}/diff?from=<id user-сообщения>&to=<id>&context=<N>` →
+      `{data:[FileDiff.Info]}` = `{file, patch, additions, deletions, status,
+      more?}`; `file` — относительно VCS-корня, `patch` — unified diff
+      (`Index:`/`@@`), `context` — строки контекста в ханке (без него — полные
+      файлы). Прогон: `harness --diff <sid> <from>` → 9 файлов, +352/−62.
+      `from` обязателен по сути: без него сервер берёт ход самого свежего
+      user-сообщения и для неактивной сессии отдаёт 0 файлов.
+- [x] **diff считается только по VCS**: для сессии с location вне git-репозитория
+      (наш тестовый `/home/kai` — не репозиторий) эндпоинт всегда отдаёт пустой
+      список, даже если в ходе правились файлы. Поэтому у карточек tool-call
+      патч берётся из `metadata.files[].patch` (есть и в live-кадре
+      `session.tool.success`, и в истории как `state.metadata`), а не из diff.
+      Кнопка в шапке при пустом ответе объясняет причину заметкой.
+      Ещё найденный квант: встречается запись `status:"added"` с пустым patch и
+      +0/−0 — файл, созданный в ходе и потом удалённый; рендер это переживает
+- [x] **M4.2 diff-просмотр**: в чате — карточки `ChatDiffItem` (кнопка ✎ в шапке
+      панели, `OpenCodeService.show_turn_diff` → `client.list_diff (from =
+      ChatModel.last_user_msg_id, context=5)`): заголовок `файл · +A/−D` со
+      статусом, сам unified diff с подсветкой `+`/`-`/`@@`/заголовков
+      (css-классы `chat-diff-*`, цвета темы), кнопки «открыть в редакторе»,
+      заметка об обрезке (`more`). Плюс **патч каждого вызова прямо в tool-карточке**
+      (`ChatToolItem.diff_text/diff_add/diff_del/diff_more` из
+      `metadata.files[]`, счётчики считаем по строкам патча — сервер их не даёт)
+      и счётчик `+A/−D` в заголовке карточки
+- [ ] M4.3: контекстные экшены «Объяснить/Рефакторинг выделение»,
 - [ ] M4.3: контекстные экшены «Объяснить/Рефакторинг выделение»,
       «Исправить диагностику» через `DiagnosticsService`

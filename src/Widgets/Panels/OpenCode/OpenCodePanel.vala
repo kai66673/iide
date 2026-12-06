@@ -15,6 +15,7 @@ public class Iide.OpenCodePanel : BasePanel {
     private Gtk.Label session_title_label;
     private Gtk.Button server_button;
     private Gtk.Label server_info_label;
+    private Gtk.Button diff_button;
     private Gtk.MenuButton agent_button;
     private Gtk.Popover agent_popover;
     private Gtk.Box agent_pop_body;
@@ -149,10 +150,19 @@ public class Iide.OpenCodePanel : BasePanel {
         });
         history_row_sids.clear ();
 
+        // изменения последнего хода сессии (GET /api/session/{sid}/diff)
+        diff_button = new Gtk.Button.from_icon_name ("document-edit-symbolic");
+        diff_button.add_css_class ("flat");
+        diff_button.tooltip_text = _("Изменения последнего хода (diff)");
+        diff_button.clicked.connect (() => {
+            service.show_turn_diff.begin ();
+        });
+
         header.prepend (state_button);
         header.prepend (session_title_label);
         header.append (server_info_label);
         header.append (agent_button);
+        header.append (diff_button);
         header.append (server_button);
         header.append (session_button);
         header.append (history_button);
@@ -512,6 +522,9 @@ public class Iide.OpenCodePanel : BasePanel {
         state_button.remove_css_class ("ocst-err");
 
         update_server_info (state);
+        // diff доступен, есть сессия и живой эндпоинт (OFF/FAILED — нечего диффить)
+        diff_button.sensitive = (state == OpenCodeState.CONNECTED ||
+            state == OpenCodeState.BUSY) && service.current_session_id != "";
 
         switch (state) {
         case OpenCodeState.OFF:
@@ -688,6 +701,22 @@ public class Iide.OpenCodePanel : BasePanel {
             }
             .opencode-panel .chat-tool-open:hover {
                 opacity: 1;
+            }
+            /* unified diff: добавления/удаления/ханки — цвета темы, чтобы
+               читались и в светлой, и в тёмной схеме */
+            .opencode-panel .chat-diff-add {
+                color: @success_color;
+                background-color: alpha(@success_color, 0.10);
+            }
+            .opencode-panel .chat-diff-del {
+                color: @destructive_color;
+                background-color: alpha(@destructive_color, 0.10);
+            }
+            .opencode-panel .chat-diff-hunk {
+                color: @accent_color;
+            }
+            .opencode-panel .chat-diff-head {
+                opacity: 0.7;
             }
             .opencode-panel .chat-assistant-bubble {
                 background-color: alpha(@card_bg_color, 0.6);

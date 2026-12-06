@@ -106,6 +106,18 @@ public class Iide.OpenCodePermissionInfo : GLib.Object {
     public string message { get; set; default = ""; }
 }
 
+// Изменение файла из GET /api/session/{sid}/diff (FileDiff.Info). Путь —
+// относительно VCS-корня; diff работает только для сессий, чей location лежит
+// в git-репозитории (для /home/kai без git сервер всегда отдаёт пустой список)
+public class Iide.OpenCodeDiffInfo : GLib.Object {
+    public string file { get; set; default = ""; }
+    public string patch { get; set; default = ""; }      // unified diff (Index/@@)
+    public int additions { get; set; default = 0; }
+    public int deletions { get; set; default = 0; }
+    public string status { get; set; default = ""; }     // added | deleted | modified
+    public bool more { get; set; default = false; }      // сервер обрезал патч
+}
+
 public class Iide.OpenCodeClient : GLib.Object {
     private const string LOG_DOMAIN = "OPENCODE-HTTP";
 
@@ -636,6 +648,57 @@ public class Iide.OpenCodeClient : GLib.Object {
     }
 
     // --- история сессий и summaries ---
+
+    // GET /api/session/{sid}/diff — изменения за ход: from — id user-сообщения,
+    // чей ход диффим (по умолчанию ход самого свежего user-сообщения), to —
+    // id более позднего user-сообщения, которым диапазон заканчивается.
+    // context — число неизменных строк вокруг ханка; без context сервер отдаёт
+    // полные файлы. Пустой список — либо в ходе не было правок, либо location
+    // сессии не в VCS (для не-git каталога сервер отвечает пустым списком)
+    public async Gee.ArrayList<OpenCodeDiffInfo> list_diff (string session_id,
+        string? from_msg = null, string? to_msg = null, string? context = null) {
+        var result = new Gee.ArrayList<OpenCodeDiffInfo> ();
+        string query = "";
+        if (from_msg != null && from_msg != "") {
+            query += (query == "" ? "?" : "&") + "from=" + from_msg;
+        }
+        if (to_msg != null && to_msg != "") {
+            query += (query == "" ? "?" : "&") + "to=" + to_msg;
+        }
+        if (context != null && context != "") {
+            query += (query == "" ? "?" : "&") + "context=" + context;
+        }
+        var root = yield request_json ("GET", "/api/session/" + session_id + "/diff" + query, null);
+        foreach (var element in data_array (root)) {
+            if (element.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var o = element.get_object ();
+            var f = string_member (o, "file");
+            if (f == null || f == "") {
+                continue;
+            }
+            var info = new OpenCodeDiffInfo ();
+            info.file = f;
+            info.patch = string_member (o, "patch") ?? "";
+            info.status = string_member (o, "status") ?? "";
+            if (o.has_member ("additions")) {
+                var n = o.get_member ("additions");
+                if (n.get_value_type () == typeof (int64)) {
+                    info.additions = (int) n.get_int ();
+                }
+            }
+            if (o.has_member ("deletions")) {
+                var n = o.get_member ("deletions");
+                if (n.get_value_type () == typeof (int64)) {
+                    info.deletions = (int) n.get_int ();
+                }
+            }
+            info.more = o.has_member ("more");
+            result.add (info);
+        }
+        return result;
+    }
 
     // Один Session.Info из list_sessions/get_session (lenient)
     private OpenCodeSessionInfo? parse_session (Json.Object o) {

@@ -27,6 +27,18 @@ public class Iide.ChatUserItem : Iide.ChatItemBase {
     }
 }
 
+// Карточка изменения файла из GET /api/session/{sid}/diff: путь от VCS-корня,
+// статус, счётчики строк и сам unified diff
+public class Iide.ChatDiffItem : Iide.ChatItemBase {
+    public string file { get; set; default = ""; }       // путь относительно корня VCS
+    public string abs_path { get; set; default = ""; }   // для «открыть в редакторе»
+    public string patch { get; set; default = ""; }
+    public string status { get; set; default = "modified"; }  // added|deleted|modified
+    public int additions { get; set; default = 0; }
+    public int deletions { get; set; default = 0; }
+    public bool more { get; set; default = false; }      // сервер урезал патч
+}
+
 // Текст ассистента — стримится дельтами
 public class Iide.ChatTextItem : ChatItemBase {
     public string text { get; set; default = ""; }
@@ -62,6 +74,13 @@ public class Iide.ChatToolItem : Iide.ChatItemBase {
     // файл, к которому относится вызов (из аргументов/метаданных tool'а) —
     // по нему работает клик «открыть в редакторе»; "" — файл не опознан
     public string file_path { get; set; default = ""; }
+    // патч вызова из metadata.files[].patch (edit/write/apply_patch): приходит
+    // в live-кадре session.tool.success и в истории как часть state.metadata
+    public string diff_text { get; set; default = ""; }
+    public int diff_add { get; set; default = 0; }
+    public int diff_del { get; set; default = 0; }
+    // сервер пометил, что патч урезан (metadata.truncated)
+    public bool diff_more { get; set; default = false; }
 
     public void update (string? state, string? details) {
         if (state != null && state != "") {
@@ -331,6 +350,9 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     // отправки (id генерируется клиентом), серверное эхо session.inbox.enqueued
     // с тем же inboxID пропускается, внешние (TUI/CLI) — добавляются
     private Gee.HashSet<string> user_msg_ids;
+    // id последнего показанного user-сообщения (своего или внешнего) — нужно
+    // как «от» для GET /api/session/{sid}/diff: сервер диффит ход этого сообщения
+    public string last_user_msg_id { get; private set; default = ""; }
     // части ответа адресуются парой (assistantMessageID, ordinal): ключ →
     // айтем, которому сейчас принадлежат дельты этой части
     private Gee.HashMap<string, ChatTextItem> text_parts;
@@ -371,6 +393,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         items.remove_all ();
         tool_items.clear ();
         user_msg_ids.clear ();
+        last_user_msg_id = "";
         text_parts.clear ();
         reasoning_parts.clear ();
         split_parts.clear ();
@@ -387,6 +410,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     public void add_user_message (string text, string? msg_id = null) {
         if (msg_id != null && msg_id != "") {
             user_msg_ids.add (msg_id);
+            last_user_msg_id = msg_id;
         }
         var bubble = new ChatUserItem (text);
         add_item (bubble);
@@ -417,6 +441,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         }
         if (inbox_id != "") {
             user_msg_ids.add (inbox_id);
+            last_user_msg_id = inbox_id;
         }
         if (text != "") {
             // внешнее сообщение (TUI/CLI/другое окно iide) — пузырёк с пометкой
@@ -619,6 +644,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                     item.input_text = OpenCodeClient.format_input_string (input_full);
                     // полные аргументы (JSON одной строкой) — здесь опознаём файл
                     resolve_tool_file (item, raw_source);
+                    extract_tool_diff (item, raw_source);
                     item.content_changed ();
                 }
             }
@@ -906,19 +932,10 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         if (path == null || path == "") {
             return;
         }
-        string abs = path;
-        if (!abs.has_prefix ("/")) {
-            abs = GLib.Path.build_filename (session.get_project_root_path (), abs);
-        }
-        // открывается только обычный файл: read иногда тычет в каталог, а
-        // click по каталогу дал бы ошибку загрузки в логе
-        try {
-            var info = GLib.File.new_for_path (abs).query_info ("standard::type",
-                GLib.FileQueryInfoFlags.NONE, null);
-            if (info == null || info.get_file_type () != GLib.FileType.REGULAR) {
-                return;
-            }
-        } catch (GLib.Error e) {
+        // ordinary file check inside: read иногда указывает на каталог, а
+        // клик по каталогу дал бы ошибку загрузки в логе
+        var abs = make_tool_absolute (path);
+        if (abs == "") {
             return;
         }
         item.file_path = abs;
@@ -992,18 +1009,132 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         return null;
     }
 
+    // патч вызова: metadata.files[] = [{file, patch}] — у live-кадров это
+    // data.metadata (приходит на session.tool.success), у истории —
+    // state.metadata. Счётчиков строк сервер не даёт — считаем по патчу
+    private void extract_tool_diff (ChatToolItem item, string? raw_json) {
+        if (raw_json == null || raw_json == "") {
+            raw_json = item.details;
+        }
+        var obj = parse_json_object (raw_json);
+        if (obj == null) {
+            return;
+        }
+        var data = obj_member (obj, "data");
+        var scope = data != null ? data : obj;
+        Json.Object? meta = obj_member (scope, "metadata");
+        if (meta == null) {
+            var st = obj_member (scope, "state");
+            if (st != null) {
+                meta = obj_member (st, "metadata");
+            }
+        }
+        if (meta == null || !meta.has_member ("files")) {
+            return;
+        }
+        var node = meta.get_member ("files");
+        if (node.get_node_type () != Json.NodeType.ARRAY) {
+            return;
+        }
+        var patches = new Gee.ArrayList<string> ();
+        foreach (var el in node.get_array ().get_elements ()) {
+            if (el.get_node_type () != Json.NodeType.OBJECT) {
+                continue;
+            }
+            var patch = str_member (el.get_object (), { "patch" });
+            if (patch != null && patch != "") {
+                patches.add (patch);
+            }
+        }
+        if (patches.is_empty) {
+            return;
+        }
+        var text = string.joinv ("\n", patches.to_array ());
+        if (text.length <= item.diff_text.length) {
+            // более короткий патч не перетирает уже показанный (бывает, что
+            // success даёт урезанный вариант после полного progress)
+            return;
+        }
+        item.diff_text = text;
+        item.diff_add = count_patch_lines (text, "+");
+        item.diff_del = count_patch_lines (text, "-");
+        if (meta.has_member ("truncated")) {
+            var t = meta.get_member ("truncated");
+            item.diff_more = t.get_value_type () == typeof (bool) ? t.get_boolean () : false;
+        }
+    }
+
+    private int count_patch_lines (string patch, string marker) {
+        int n = 0;
+        foreach (var line in patch.split ("\n")) {
+            if (line.has_prefix (marker)) {
+                // заголовки файлов (+++/---) в счёт не идут
+                if (line.has_prefix (marker + marker + " ") || line.has_prefix (marker + marker + "/")) {
+                    continue;
+                }
+                n++;
+            }
+        }
+        return n;
+    }
+
+    // M4.2: diff-карточки из GET /api/session/{sid}/diff
+    public void show_diff (Gee.ArrayList<OpenCodeDiffInfo> diffs, string title) {
+        if (diffs.is_empty) {
+            add_note (_("🗕 Изменений нет: сервер не вернул ни одного файла. Так бывает, если в ходе не правили файлы или если каталог сессии не в git — diff считается по VCS."));
+            return;
+        }
+        add_note (title);
+        foreach (var d in diffs) {
+            var item = new ChatDiffItem ();
+            item.file = d.file;
+            item.patch = d.patch;
+            item.status = d.status;
+            item.additions = d.additions;
+            item.deletions = d.deletions;
+            item.more = d.more;
+            item.abs_path = make_tool_absolute (d.file);
+            add_item (item);
+        }
+        logger.info (LOG_DOMAIN, "Diff: показано файлов %d (сессия %s)".printf (diffs.size, session_id));
+    }
+
+    // путь из diff/метаданных (часто относительный VCS-корня) → абсолютный;
+    // открывается только если это существующий обычный файл
+    private string make_tool_absolute (string p) {
+        string abs = p;
+        if (!abs.has_prefix ("/")) {
+            abs = GLib.Path.build_filename (session.get_project_root_path (), abs);
+        }
+        try {
+            var info = GLib.File.new_for_path (abs).query_info ("standard::type",
+                GLib.FileQueryInfoFlags.NONE, null);
+            if (info == null || info.get_file_type () != GLib.FileType.REGULAR) {
+                return "";
+            }
+        } catch (GLib.Error e) {
+            return "";
+        }
+        return abs;
+    }
+
+    // открыть файл по пути из карточки (tool-call или diff)
+    public void open_file_path (string path) {
+        if (path == "") {
+            return;
+        }
+        var file = GLib.File.new_for_path (path);
+        if (!file.query_exists (null)) {
+            logger.info (LOG_DOMAIN, "Файл больше недоступен: %s".printf (path));
+            return;
+        }
+        logger.info (LOG_DOMAIN, "Открыт файл: %s".printf (path));
+        session.document_manager.open_document (file, null);
+    }
+
     // ответ на клик по кнопке «открыть» в карточке tool-call
     public void open_tool_file (ChatToolItem item) {
-        if (item.file_path == "") {
-            return;
-        }
-        var file = GLib.File.new_for_path (item.file_path);
-        if (!file.query_exists (null)) {
-            logger.info (LOG_DOMAIN, "Файл из tool-call больше недоступен: %s".printf (item.file_path));
-            return;
-        }
-        logger.info (LOG_DOMAIN, "Открыт файл из tool-call: %s".printf (item.file_path));
-        session.document_manager.open_document (file, null);
+        open_file_path (item.file_path);
     }
 
     // пузырёк, добавленный в момент отправки, переезжает на границу шага —
@@ -1093,6 +1224,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         }
         item.update (state, raw_source);
         resolve_tool_file (item, raw_source);
+        extract_tool_diff (item, raw_source);
         return item;
     }
 

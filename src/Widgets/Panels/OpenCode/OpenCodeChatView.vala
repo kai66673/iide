@@ -135,6 +135,7 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         var text_item = it as ChatTextItem;
         var reasoning_item = it as ChatReasoningItem;
         var tool_item = it as ChatToolItem;
+        var diff_item = it as ChatDiffItem;
         var perm_item = it as ChatPermissionItem;
         var form_item = it as ChatFormItem;
         var status_item = it as ChatStatusItem;
@@ -142,6 +143,8 @@ public class Iide.OpenCodeChatView : Gtk.Box {
 
         if (user_item != null) {
             return make_user_row (user_item);
+        } else if (diff_item != null) {
+            return make_diff_row (diff_item);
         } else if (reasoning_item != null) {
             return make_thinking_row (reasoning_item);
         } else if (text_item != null) {
@@ -323,6 +326,9 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         if (item.state != "success") {
             title += " · " + state_label;
         }
+        if (item.diff_add > 0 || item.diff_del > 0) {
+            title += " · +%d/−%d".printf (item.diff_add, item.diff_del);
+        }
 
         var expander = new Gtk.Expander ("⚙ " + title);
         if (item.state == "error") {
@@ -345,23 +351,112 @@ public class Iide.OpenCodeChatView : Gtk.Box {
         if (item.input_text == "" && item.output_text == "" && item.message == "") {
             content.append (make_io_block ("RAW", item.details == "" ? "—" : item.details, true));
         }
+        if (item.diff_text != "") {
+            var head = new Gtk.Label (_("Изменения +%d/−%d").printf (item.diff_add, item.diff_del));
+            head.xalign = 0;
+            head.add_css_class ("dim-label");
+            content.append (head);
+            content.append (make_diff_view (item.diff_text));
+            if (item.diff_more) {
+                content.append (make_note_label (_("сервер урезал патч вызова")));
+            }
+        }
         expander.set_child (content);
 
         // M4: клик по файлу вызова — открываем его в редакторе. Кнопка рядом с
         // экспандером, а не внутри заголовка: клик по заголовку и так тудуш
         // (раскрытие), два действия на одно нажатие запутали бы
-        if (item.file_path == "") {
-            return expander;
+        return with_open_button (expander, item.file_path);
+    }
+
+    // карточка изменения файла из GET /api/session/{sid}/diff
+    private Gtk.Widget make_diff_row (ChatDiffItem item) {
+        string mark = "?";
+        switch (item.status) {
+        case "added":
+            mark = "＋";
+            break;
+        case "deleted":
+            mark = "－";
+            break;
+        case "modified":
+            mark = "±";
+            break;
         }
-        expander.hexpand = true;
+        var head = "🗕 %s %s · +%d/−%d".printf (mark, item.file, item.additions, item.deletions);
+        var expander = new Gtk.Expander (head);
+        var content = new Gtk.Box (Gtk.Orientation.VERTICAL, 4);
+        var where = new Gtk.Label (item.abs_path != "" ? item.abs_path : item.file);
+        where.xalign = 0;
+        where.selectable = true;
+        where.add_css_class ("dim-label");
+        where.add_css_class ("caption");
+        content.append (where);
+        if (item.more) {
+            content.append (make_note_label (_("сервер урезал патч (полный — в самом diff-эндпоинте без context)")));
+        }
+        content.append (make_diff_view (item.patch));
+        expander.set_child (content);
+        return with_open_button (expander, item.abs_path);
+    }
+
+    // unified diff → строки с подсветкой (css-классы чат-панели). Строки не
+    // переносятся: в diff перенос ломает выравнивание, длинные — под обрезку
+    private Gtk.Widget make_diff_view (string patch, int max_lines = 400) {
+        var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 0);
+        var lines = patch.split ("\n");
+        int n = 0;
+        foreach (var line in lines) {
+            if (n >= max_lines) {
+                box.append (make_note_label(
+                    _("… ещё %d строк патча").printf (lines.length - n)));
+                break;
+            }
+            var lbl = new Gtk.Label (line == "" ? " " : line);
+            lbl.xalign = 0;
+            lbl.yalign = 0;
+            lbl.selectable = true;
+            lbl.ellipsize = Pango.EllipsizeMode.END;
+            lbl.max_width_chars = 110;
+            lbl.add_css_class ("chat-md-code");
+            if (line.has_prefix ("+++") || line.has_prefix ("---") || line.has_prefix ("Index:")) {
+                lbl.add_css_class ("chat-diff-head");
+            } else if (line.has_prefix ("@@")) {
+                lbl.add_css_class ("chat-diff-hunk");
+            } else if (line.has_prefix ("+")) {
+                lbl.add_css_class ("chat-diff-add");
+            } else if (line.has_prefix ("-")) {
+                lbl.add_css_class ("chat-diff-del");
+            }
+            box.append (lbl);
+            n++;
+        }
+        return box;
+    }
+
+    private Gtk.Widget make_note_label (string text) {
+        var lbl = new Gtk.Label (text);
+        lbl.xalign = 0;
+        lbl.add_css_class ("dim-label");
+        lbl.add_css_class ("caption");
+        return lbl;
+    }
+
+    // ряд «карточка + кнопка открыть файл»; без опознанного пути — просто
+    // карточка (кнопка вела бы в пустоту)
+    private Gtk.Widget with_open_button (Gtk.Widget body, string path) {
+        if (path == "") {
+            return body;
+        }
+        body.hexpand = true;
         var row = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 4);
-        row.append (expander);
+        row.append (body);
         var open_btn = new Gtk.Button.from_icon_name ("document-open-symbolic");
         open_btn.add_css_class ("flat");
         open_btn.add_css_class ("chat-tool-open");
         open_btn.valign = Gtk.Align.CENTER;
-        open_btn.tooltip_text = _("Открыть в редакторе: %s").printf (item.file_path);
-        open_btn.clicked.connect (() => { model.open_tool_file (item); });
+        open_btn.tooltip_text = _("Открыть в редакторе: %s").printf (path);
+        open_btn.clicked.connect (() => { model.open_file_path (path); });
         row.append (open_btn);
         return row;
     }

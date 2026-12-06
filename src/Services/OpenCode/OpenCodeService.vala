@@ -16,6 +16,8 @@ public class Iide.OpenCodeService : GLib.Object {
     private const string LOG_DOMAIN = "OPENCODE";
     private const int START_TIMEOUT_MS = 20000;
     private const string SESSION_FILE_NAME = "opencode.json"; // в каталоге .iide/
+    // строки контекста в ханках diff (GET /diff без context — полные файлы)
+    private const string DIFF_CONTEXT_LINES = "5";
 
     private weak WindowSession session;
     private weak LoggerService logger;
@@ -349,6 +351,21 @@ public class Iide.OpenCodeService : GLib.Object {
         chat_model.form_cancel_requested.connect ((fid) => {
             cancel_form_request.begin (fid);
         });
+    }
+
+    // M4.2: изменения последнего хода сессии — GET /api/session/{sid}/diff.
+    // Считается по VCS: если каталог сессии не в git-репозитории, сервер
+    // отдаёт пустой список (проверено на сессии в /home/kai без git)
+    public async void show_turn_diff () {
+        if (current_session_id == "" || !client.has_endpoint) {
+            chat_model.add_note (_("🗕 Diff недоступен: нет активной сессии"));
+            return;
+        }
+        var from = chat_model.last_user_msg_id;
+        var diffs = yield client.list_diff (current_session_id, from, null, DIFF_CONTEXT_LINES);
+        logger.info (LOG_DOMAIN, "Diff: запрошен ход (from=%s), файлов %d".printf (
+            from != "" ? from : "<автоматически>", diffs.size));
+        chat_model.show_diff (diffs, _("🗕 Изменения хода сессии"));
     }
 
     // ---------------------------------------------------------------
