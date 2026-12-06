@@ -12,6 +12,12 @@ public enum Iide.OpenCodeState {
     FAILED      // бинарник не найден или health-check не прошёл
 }
 
+public enum Iide.OpenCodeAskKind {
+    EXPLAIN,            // «Объяснить выделение»
+    REFACTOR,           // «Рефакторинг выделение»
+    FIX_DIAGNOSTICS     // «Исправить диагностику» (берём диагностики DiagnosticsService)
+}
+
 public class Iide.OpenCodeService : GLib.Object {
     private const string LOG_DOMAIN = "OPENCODE";
     private const int START_TIMEOUT_MS = 20000;
@@ -467,7 +473,7 @@ public class Iide.OpenCodeService : GLib.Object {
         return yield client.create_session (agent, dir);
     }
 
-    public async void send_prompt (string text) {
+    public async void send_prompt (string text, string[]? file_uris = null) {
         var trimmed = text.strip ();
         if (trimmed == "") {
             return;
@@ -493,9 +499,9 @@ public class Iide.OpenCodeService : GLib.Object {
         // с ним же, и эхо session.inbox.enqueued несёт inboxID == этот id — так
         // ChatModel отличает наше сообщение от внешних (TUI/CLI) и не дублирует
         string msg_id = make_msg_id ();
-        chat_model.add_user_message (trimmed, msg_id);
+        chat_model.add_user_message (trimmed, msg_id, attach_labels (file_uris));
         set_state (OpenCodeState.BUSY);
-        string? sent_id = yield client.send_prompt (current_session_id, trimmed, msg_id);
+        string? sent_id = yield client.send_prompt (current_session_id, trimmed, msg_id, file_uris);
         bool ok = sent_id != null;
         if (!ok) {
             // ID мог достаться от прежнего запуска opencode (сессии хранятся в
@@ -508,7 +514,7 @@ public class Iide.OpenCodeService : GLib.Object {
                 chat_model.attach_session (fresh_sid);
                 persist_session ();
                 adopt_project_hint ();
-                sent_id = yield client.send_prompt (fresh_sid, trimmed, msg_id);
+                sent_id = yield client.send_prompt (fresh_sid, trimmed, msg_id, file_uris);
                 ok = sent_id != null;
             }
         }
@@ -529,6 +535,152 @@ public class Iide.OpenCodeService : GLib.Object {
             rand.append_printf ("%02x", (uint) GLib.Random.int_range (0, 256));
         }
         return "msg_%014llx%s".printf (ms, rand.str);
+    }
+
+    // Контекстный запрос из редактора (M4.3): промпт + вложение
+    // PromptInput.FileAttachment с диапазоном строк
+    // (file:///path?start=N&end=M). Строки 1-базовые и включительные — проверено
+    // на живом сервере 2.4.5: start=10&end=12 вернул ровно sed -n '10,12p'.
+    // Так фрагмент попадает в контекст модели как файл, а не как пересказанный
+    // текст: start_line/end_line == 0 → прикладываем файл целиком (без query)
+    public void ask_about_range (string file_uri, int start_line, int end_line,
+                                 Iide.OpenCodeAskKind kind, string extra = "",
+                                 bool buffer_dirty = false) {
+        if (file_uri == "") {
+            return;
+        }
+        string attach = file_uri;
+        if (start_line > 0 && end_line >= start_line) {
+            attach = "%s?start=%d&end=%d".printf (file_uri, start_line, end_line);
+        }
+
+        string name = file_uri;
+        try {
+            name = GLib.File.new_for_uri (file_uri).get_basename ();
+        } catch (GLib.Error e) {
+            // урну оставим как есть — имя нужно только для читаемого промпта
+        }
+
+        var prompt = new StringBuilder ();
+        switch (kind) {
+        case Iide.OpenCodeAskKind.EXPLAIN:
+            prompt.append_printf ("Разбери код из приложенного фрагмента файла %s", name);
+            append_range_hint (prompt, start_line, end_line);
+            prompt.append (": что он делает, как устроен поток управления, "
+                + "от каких внешних состояний зависит и какие у него побочные эффекты. "
+                + "Отвечай по-русски. Ничего не редактируй — только разбор.");
+            break;
+        case Iide.OpenCodeAskKind.REFACTOR:
+            prompt.append_printf ("Предложи рефакторинг кода из приложенного фрагмента файла %s", name);
+            append_range_hint (prompt, start_line, end_line);
+            prompt.append (". Сначала — короткий список конкретных проблем и что "
+                + "улучшает каждая правка, затем — изменённый фрагмент одним блоком кода. "
+                + "Сам файл не редактируй: это предложение, правки подтвердит пользователь. "
+                + "Отвечай по-русски.");
+            break;
+        case Iide.OpenCodeAskKind.FIX_DIAGNOSTICS:
+            prompt.append_printf ("В файле %s есть диагностики LSP:\n%s\n", name, extra);
+            prompt.append ("Исправь их в этом файле, опираясь на приложенный фрагмент. "
+                + "Если диагностика относится к коду вне приложенного диапазона — "
+                + "скажи об этом отдельно, не правь наугад. После правок кратко "
+                + "опиши причину каждой. Отвечай по-русски.");
+            break;
+        }
+        if (buffer_dirty) {
+            // редактор ещё не сохранил буфер — сервер читает файл с диска,
+            // об этом надо сказать прямо, иначе разбор будет про старый код
+            prompt.append ("\n\nВнимание: буфер в редакторе не сохранён, "
+                + "приложенный фрагмент взят с диска (возможно, устарел).");
+        }
+
+        logger.info (LOG_DOMAIN, "Запрос из редактора: %s %s (%s%s)".printf (
+            ask_kind_name (kind), file_uri,
+            start_line > 0 ? "%d-%d".printf (start_line, end_line) : "весь файл",
+            buffer_dirty ? ", буфер не сохранён" : ""));
+        chat_model.add_note (_("💬 %s: %s").printf (ask_kind_title (kind), name));
+        string[] uris = { attach };
+        send_prompt.begin (prompt.str, uris);
+    }
+
+    private void append_range_hint (StringBuilder prompt, int start_line, int end_line) {
+        if (start_line > 0 && end_line >= start_line) {
+            if (end_line == start_line) {
+                prompt.printf (" (строка %d)", start_line);
+            } else {
+                prompt.printf (" (строки %d–%d)", start_line, end_line);
+            }
+        } else {
+            prompt.append (" (файл целиком)");
+        }
+    }
+
+    private string ask_kind_name (Iide.OpenCodeAskKind kind) {
+        switch (kind) {
+        case Iide.OpenCodeAskKind.EXPLAIN:
+            return "explain";
+        case Iide.OpenCodeAskKind.REFACTOR:
+            return "refactor";
+        default:
+            return "fix-diagnostics";
+        }
+    }
+
+    private string ask_kind_title (Iide.OpenCodeAskKind kind) {
+        switch (kind) {
+        case Iide.OpenCodeAskKind.EXPLAIN:
+            return _("Объяснить выделение");
+        case Iide.OpenCodeAskKind.REFACTOR:
+            return _("Рефакторинг выделения");
+        default:
+            return _("Исправить диагностику");
+        }
+    }
+
+    // подпись вложений под пузырьком пользователя: file:///…/foo.vala?start=10&end=12
+    // → «📎 foo.vala:10-12» (строки 1-базовые — те же, что в промпте). Такую
+    // урну сервер принимает и сам читает диапазон с диска (проверено на 2.4.5)
+    private string attach_labels (string[]? file_uris) {
+        if (file_uris == null || file_uris.length == 0) {
+            return "";
+        }
+        var labels = new StringBuilder ();
+        foreach (var uri in file_uris) {
+            if (uri == "") {
+                continue;
+            }
+            string path = uri;
+            string range = "";
+            int q = path.index_of ("?");
+            if (q >= 0) {
+                string query = path.substring (q + 1);
+                path = path.substring (0, q);
+                int start = -1;
+                int end = -1;
+                foreach (var kv in query.split ("&")) {
+                    if (kv.has_prefix ("start=")) {
+                        start = int.parse (kv.substring (6));
+                    } else if (kv.has_prefix ("end=")) {
+                        end = int.parse (kv.substring (4));
+                    }
+                }
+                if (start > 0) {
+                    range = end >= start ? ":%d-%d".printf (start, end) : ":%d".printf (start);
+                }
+            }
+            if (path.has_prefix ("file://")) {
+                path = path.substring (7);
+            }
+            string? unescaped = GLib.Uri.unescape_string (path);
+            string name = GLib.Path.get_basename (unescaped != null ? unescaped : path);
+            if (labels.len > 0) {
+                labels.append (", ");
+            }
+            labels.append (name + range);
+        }
+        if (labels.len == 0) {
+            return "";
+        }
+        return "📎 " + labels.str;
     }
 
     public void new_conversation () {

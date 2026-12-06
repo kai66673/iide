@@ -243,18 +243,33 @@ public class Iide.OpenCodeChatView : Gtk.Box {
     // (TUI/CLI/другое окно) — приглушённый, с подписью «из другого клиента»
     private Gtk.Widget make_user_row (ChatUserItem item) {
         var bubble = make_bubble (item.text, "chat-user-bubble", Gtk.Align.END);
-        if (!item.external) {
+        if (item.attach == "" && !item.external) {
             return bubble;
         }
-        bubble.add_css_class ("chat-user-external");
         var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 2);
         box.halign = Gtk.Align.END;
-        var caption = new Gtk.Label (_("из другого клиента"));
-        caption.add_css_class ("chat-meta");
-        caption.add_css_class ("dim-label");
-        caption.xalign = 1;
-        box.append (caption);
+        if (item.external) {
+            bubble.add_css_class ("chat-user-external");
+            var caption = new Gtk.Label (_("из другого клиента"));
+            caption.add_css_class ("chat-meta");
+            caption.add_css_class ("dim-label");
+            caption.xalign = 1;
+            box.append (caption);
+        }
         box.append (bubble);
+        if (item.attach != "") {
+            // что именно уехало во вложении (файл и диапазон строк) — иначе
+            // промпт контекстного экшена выглядит как просьба «ни о чём»
+            var att = new Gtk.Label (item.attach);
+            att.add_css_class ("chat-meta");
+            att.add_css_class ("dim-label");
+            att.xalign = 1;
+            // перенос обязателен: pitfall 209b07b (hscrollbar NEVER → min width)
+            att.wrap = true;
+            att.wrap_mode = Pango.WrapMode.WORD_CHAR;
+            att.max_width_chars = 60;
+            box.append (att);
+        }
         return box;
     }
 

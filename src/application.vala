@@ -74,6 +74,13 @@ public class Iide.Application : Adw.Application {
         action_manager.register_action (this, new ToggleOverwriteAction ());
         action_manager.register_action (this, new ShowOpenCodePanelAction ());
         action_manager.register_action (this, new OpenCodeNewChatAction ());
+        // M4.3: контекстные экшены «из редактора в чат» (пункты контекстного меню
+        // редактора, см. extra_menu в SourceView)
+        action_manager.register_action (this, new OpenCodeAskSelectionAction (
+            Iide.OpenCodeAskKind.EXPLAIN));
+        action_manager.register_action (this, new OpenCodeAskSelectionAction (
+            Iide.OpenCodeAskKind.REFACTOR));
+        action_manager.register_action (this, new OpenCodeFixDiagnosticsAction ());
         // Мёртвый SimpleAction toggle-overwrite отсюда удалён: его группа
         // (simple_action_group) никуда не вставлялась, а акселератор на Insert
         // на уровне приложения перехватывал бы клавишу в VTE/диалогах.
@@ -948,6 +955,246 @@ private class Iide.OpenCodeNewChatAction : Iide.AppAction {
             return;
         }
         win.session.opencode_service.new_conversation ();
+        win.reveal_opencode_panel ();
+    }
+}
+
+// --- M4.3: контекстные экшены редактор → OpenCode ---------------------------
+// Общие вспомогательные расчёты для трёх экшенов ниже: границы фрагмента и
+// диагностики файла. Строки отдаём 1-базовыми и включительными — контракт
+// PromptInput.FileAttachment (file:///…?start=N&end=M) проверен на сервере
+// 2.4.5: start=10&end=12 вернул ровно sed -n '10,12p'
+private class Iide.OpenCodeAskHelper {
+    // диапазон строки под курсором, когда выделения нет
+    public static int cursor_line (Iide.SourceView view) {
+        unowned Gtk.TextBuffer buffer = view.get_buffer ();
+        Gtk.TextIter iter;
+        buffer.get_iter_at_mark (out iter, buffer.get_insert ());
+        return iter.get_line () + 1;
+    }
+
+    // границы выделения в строках (1-базовые, включительно). GtkTextView
+    // нормализует границы, но end может указывать на начало следующей строки
+    // (выделение до конца строки) — тогда её не включаем
+    public static bool selection_range (Iide.SourceView view,
+                                        out int start_line, out int end_line) {
+        start_line = 0;
+        end_line = 0;
+        unowned Gtk.TextBuffer buffer = view.get_buffer ();
+        Gtk.TextIter start, end;
+        if (!buffer.get_selection_bounds (out start, out end)) {
+            return false;
+        }
+        start_line = start.get_line () + 1;
+        end_line = end.get_line () + 1;
+        if (end_line > start_line && end.get_line_offset () == 0) {
+            end_line--;
+        }
+        if (end_line < start_line) {
+            end_line = start_line;
+        }
+        return true;
+    }
+
+    // диагностики файла по всем LSP-серверам (per-server ключ в DiagnosticsService)
+    public static Gee.ArrayList<Iide.LspDiagnostic> diagnostics_for_uri (
+            Iide.WindowSession session, string uri) {
+        var found = new Gee.ArrayList<Iide.LspDiagnostic> ();
+        if (session.diagnostics_service == null || uri == "") {
+            return found;
+        }
+        foreach (var by_uri in session.diagnostics_service.get_server_map ().values) {
+            var list = by_uri.get (uri);
+            if (list != null) {
+                found.add_all (list);
+            }
+        }
+        found.sort ((a, b) => {
+            if (a.start_line != b.start_line) {
+                return a.start_line - b.start_line;
+            }
+            return a.start_column - b.start_column;
+        });
+        return found;
+    }
+
+    private static string severity_name (int severity) {
+        switch (severity) {
+        case 1:
+            return "ошибка";
+        case 2:
+            return "предупреждение";
+        case 3:
+            return "информация";
+        default:
+            return "подсказка";
+        }
+    }
+
+    // текст списка диагностик для промпта; min/max — границы по строкам
+    // (1-базовые, включительно), 0 если списков нет. Сообщения многострочные —
+    // сворачиваем в одну строку, иначе список разъедетcя
+    public static string format_diagnostics (Gee.ArrayList<Iide.LspDiagnostic> diags,
+                                            out int min_line, out int max_line) {
+        var sb = new StringBuilder ();
+        min_line = 0;
+        max_line = 0;
+        int shown = 0;
+        foreach (var d in diags) {
+            if (shown >= 30) {
+                sb.append_printf ("… и ещё %d\n", diags.size - shown);
+                break;
+            }
+            sb.append_printf ("%s: %d:%d — %s\n", severity_name (d.severity),
+                              d.start_line + 1, d.start_column + 1,
+                              one_line (d.message));
+            if (d.server_name != "") {
+                sb.append_printf ("  [%s]\n", d.server_name);
+            }
+            int first = d.start_line + 1;
+            int last = d.end_line + 1;
+            if (min_line == 0 || first < min_line) {
+                min_line = first;
+            }
+            if (last > max_line) {
+                max_line = last;
+            }
+            shown++;
+        }
+        return sb.str;
+    }
+
+    private static string one_line (string text) {
+        var parts = text.split ("\n");
+        var flat = new StringBuilder ();
+        foreach (var part in parts) {
+            var trimmed = part.strip ();
+            if (trimmed == "") {
+                continue;
+            }
+            if (flat.len > 0) {
+                flat.append (" | ");
+            }
+            flat.append (trimmed);
+        }
+        return flat.str;
+    }
+}
+
+// «Объяснить выделение» / «Рефакторинг выделение»: промпт + file-вложение с
+// диапазоном строк выделения (без выделения — строка под курсором)
+private class Iide.OpenCodeAskSelectionAction : Iide.AppAction {
+    private Iide.OpenCodeAskKind kind;
+
+    public OpenCodeAskSelectionAction (Iide.OpenCodeAskKind kind) {
+        this.kind = kind;
+    }
+
+    public override string id {
+        get { return kind == Iide.OpenCodeAskKind.REFACTOR
+                  ? "opencode-refactor-selection" : "opencode-explain-selection"; }
+    }
+    public override string name {
+        get { return kind == Iide.OpenCodeAskKind.REFACTOR
+                  ? _("Рефакторинг выделение") : _("Объяснить выделение"); }
+    }
+    public override string? description {
+        get { return kind == Iide.OpenCodeAskKind.REFACTOR
+                  ? _("Предложить рефакторинг выделенного фрагмента")
+                  : _("Объяснить выделенный фрагмент кода"); }
+    }
+    public override string? icon_name {
+        get { return kind == Iide.OpenCodeAskKind.REFACTOR
+                  ? "edit-find-replace-symbolic" : "dialog-question-symbolic"; }
+    }
+    public override string? category { get { return "OpenCode"; } }
+    // Горячих клавиш по умолчанию нет — по конвенции страницы Shortcuts, как у
+    // show-opencode-panel
+    public override string? default_shortcut { get { return null; } }
+
+    public override bool can_execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        var win = app ? .active_window as Iide.Window;
+        return win ? .get_active_source_view () != null;
+    }
+
+    public override void execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        var win = app ? .active_window as Iide.Window;
+        if (win == null) {
+            return;
+        }
+        var view = win.get_active_source_view ();
+        if (view == null || !view.uri.has_prefix ("file://")) {
+            return;
+        }
+        int start_line;
+        int end_line;
+        if (!Iide.OpenCodeAskHelper.selection_range (view, out start_line, out end_line)) {
+            start_line = Iide.OpenCodeAskHelper.cursor_line (view);
+            end_line = start_line;
+        }
+        win.session.opencode_service.ask_about_range (view.uri, start_line, end_line,
+                                                      kind, "", view.buffer.get_modified ());
+        win.reveal_opencode_panel ();
+    }
+}
+
+// «Исправить диагностику»: список диагностик файла берём из DiagnosticsService
+// (по всем LSP-серверам), прикладываем диапазон, накрывающий все диагностики
+// (с запасом), а не всю файл — иначе контекст дорогой
+private class Iide.OpenCodeFixDiagnosticsAction : Iide.AppAction {
+    private const int PAD_LINES = 60;
+    // шире этого диапазона не прикладываем: файл целиком дешевле в разборе,
+    // чем огородный ханк, и модель всё равно его прочитает сама
+    private const int MAX_SPAN = 400;
+
+    public override string id { get { return "opencode-fix-diagnostics"; } }
+    public override string name { get { return _("Исправить диагностику"); } }
+    public override string? description { get { return _("Исправить диагностики LSP в текущем файле"); } }
+    public override string? icon_name { get { return "edit-undo-symbolic"; } }
+    public override string? category { get { return "OpenCode"; } }
+    public override string? default_shortcut { get { return null; } }
+
+    public override bool can_execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        var win = app ? .active_window as Iide.Window;
+        return win ? .get_active_source_view () != null;
+    }
+
+    public override void execute () {
+        var app = GLib.Application.get_default () as Iide.Application;
+        var win = app ? .active_window as Iide.Window;
+        if (win == null) {
+            return;
+        }
+        var view = win.get_active_source_view ();
+        if (view == null || !view.uri.has_prefix ("file://")) {
+            return;
+        }
+        var diags = Iide.OpenCodeAskHelper.diagnostics_for_uri (win.session, view.uri);
+        if (diags.is_empty) {
+            win.session.opencode_service.chat_model.add_note (
+                _("🩹 Диагностик в этом файле нет — править нечего"));
+            win.reveal_opencode_panel ();
+            return;
+        }
+        int min_line;
+        int max_line;
+        string text = Iide.OpenCodeAskHelper.format_diagnostics (diags, out min_line, out max_line);
+        unowned Gtk.TextBuffer buffer = view.get_buffer ();
+        int last_line = buffer.get_line_count ();
+        int start_line = int.max (1, min_line - PAD_LINES);
+        int end_line = int.min (last_line, max_line + PAD_LINES);
+        if (end_line - start_line + 1 > MAX_SPAN) {
+            start_line = 0;     // 0 — приложить файл целиком (без ?start=&end=)
+            end_line = 0;
+        }
+        win.session.opencode_service.chat_model.add_note (
+            _("🩹 Диагностик в файле: %d").printf (diags.size));
+        win.session.opencode_service.ask_about_range (view.uri, start_line, end_line,
+                                                      Iide.OpenCodeAskKind.FIX_DIAGNOSTICS,
+                                                      text, view.buffer.get_modified ());
         win.reveal_opencode_panel ();
     }
 }

@@ -21,9 +21,13 @@ public class Iide.ChatUserItem : Iide.ChatItemBase {
     // true — текст ввёл не iide (TUI/CLI/другое окно): в чате такой пузырёк
     // помечается подписью «из другого клиента»
     public bool external { get; private set; default = false; }
-    public ChatUserItem (string text, bool external = false) {
+    // что прикреплено к сообщению (file:-вложение с диапазоном строк) — текстовая
+    // подпись вида «src/foo.vala:120–180»; "" — вложений нет
+    public string attach { get; private set; default = ""; }
+    public ChatUserItem (string text, bool external = false, string attach = "") {
         this.text = text;
         this.external = external;
+        this.attach = attach;
     }
 }
 
@@ -407,12 +411,12 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         current_usage = null;
     }
 
-    public void add_user_message (string text, string? msg_id = null) {
+    public void add_user_message (string text, string? msg_id = null, string attach = "") {
         if (msg_id != null && msg_id != "") {
             user_msg_ids.add (msg_id);
             last_user_msg_id = msg_id;
         }
-        var bubble = new ChatUserItem (text);
+        var bubble = new ChatUserItem (text, false, attach);
         add_item (bubble);
         // steer: сообщение отправлено посреди исполнения — модель увидит его
         // только на границе шага, туда пузырёк и переедет на inbox.delivered

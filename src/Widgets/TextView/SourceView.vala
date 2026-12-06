@@ -139,9 +139,19 @@ public class Iide.SourceView : GtkSource.View {
         view_section.append (_("Folding"), "app.show-folding-gutter");
         view_section.append (_("Format"), "app.format");
 
+        // M4.3: контекстные запросы в чат OpenCode (см. OpenCodeAskSelectionAction
+        // и OpenCodeFixDiagnosticsAction в application.vala). extra_menu —
+        // унаследованное свойство Gtk.TextView, GTK подмешивает его во встроенное
+        // контекстное меню вьюхи; экшены ищутся в группе приложения (app.*)
+        var ai_section = new GLib.Menu ();
+        ai_section.append (_("Объяснить выделение"), "app.opencode-explain-selection");
+        ai_section.append (_("Рефакторинг выделение"), "app.opencode-refactor-selection");
+        ai_section.append (_("Исправить диагностику"), "app.opencode-fix-diagnostics");
+
         var extra_menu = new GLib.Menu ();
         extra_menu.append_section (null, zoom_section);
         extra_menu.append_section (null, view_section);
+        extra_menu.append_section (null, ai_section);
         this.extra_menu = extra_menu;
 
         // полевые настройки: лямбды ниже не должны захватывать локальную settings

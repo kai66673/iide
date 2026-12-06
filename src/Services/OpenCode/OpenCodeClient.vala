@@ -271,7 +271,8 @@ public class Iide.OpenCodeClient : GLib.Object {
     // inboxID == этот id (проверено curl) — по нему ChatModel не дублирует
     // собственное сообщение и различает внешние (TUI/CLI).
     // Возвращает id сообщения (или переданный, или серверный) либо null при ошибке.
-    public async string? send_prompt (string session_id, string text, string? message_id = null) {
+    public async string? send_prompt (string session_id, string text, string? message_id = null,
+                                      string[]? file_uris = null) {
         var builder = new Json.Builder ();
         builder.begin_object ();
         builder.set_member_name ("text");
@@ -279,6 +280,24 @@ public class Iide.OpenCodeClient : GLib.Object {
         if (message_id != null && message_id != "") {
             builder.set_member_name ("id");
             builder.add_string_value (message_id);
+        }
+        // PromptInput.FileAttachment: uri — file:-URL, для текстового файла можно
+        // дать диапазон строк: file:///path?start=N&end=M (схема /prompt, v2.4.5).
+        // Так выделение/диагностика попадают в контекст модели как файл, а не
+        // как пересказанный текст
+        if (file_uris != null && file_uris.length > 0) {
+            builder.set_member_name ("files");
+            builder.begin_array ();
+            foreach (var uri in file_uris) {
+                if (uri == "") {
+                    continue;
+                }
+                builder.begin_object ();
+                builder.set_member_name ("uri");
+                builder.add_string_value (uri);
+                builder.end_object ();
+            }
+            builder.end_array ();
         }
         builder.end_object ();
         var generator = new Json.Generator ();
