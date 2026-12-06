@@ -224,6 +224,17 @@ public class Iide.PreferencesDialog : Adw.PreferencesWindow {
         });
         opencode_group.add (opencode_auto_start_row);
 
+        var opencode_mode_row = new Adw.ComboRow () {
+            title = _("Server Mode"),
+            subtitle = _("Shared background service (sessions shared with TUI/CLI) or a dedicated 'opencode serve' per window")
+        };
+        opencode_mode_row.model = new Gtk.StringList ({ _("Shared background service"), _("Dedicated server per window") });
+        opencode_mode_row.selected = settings.opencode_server_mode == "dedicated" ? 1 : 0;
+        opencode_mode_row.notify["selected"].connect (() => {
+            settings.opencode_server_mode = opencode_mode_row.selected == 1 ? "dedicated" : "shared";
+        });
+        opencode_group.add (opencode_mode_row);
+
         var opencode_binary_row = new Adw.EntryRow () {
             title = _("OpenCode Binary Path"),
         };

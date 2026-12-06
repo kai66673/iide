@@ -7,14 +7,9 @@
  * Статус READY устанавливает уже сервис-слой после health-check /api/info.
  */
 
-public enum Iide.OpenCodeServerStatus {
-    STOPPED,    // процесс не запущен
-    STARTING,   // процесс запущен, URL/health ещё не подтверждены
-    READY,      // API отвечает (отмечено сервисом через mark_ready)
-    FAILED      // бинарник не найден или не прошёл health-check
-}
+// OpenCodeServerStatus — в OpenCodeDiscovery.vala (общ для обоих режимов)
 
-public class Iide.OpenCodeServer : GLib.Object {
+public class Iide.OpenCodeServer : GLib.Object, OpenCodeEndpointProvider {
     private const string LOG_DOMAIN = "OPENCODE";
     private const int SIGTERM_NUM = 15; // SIGTERM
 
@@ -29,15 +24,11 @@ public class Iide.OpenCodeServer : GLib.Object {
     private uint restart_source_id = 0;
     private int restart_attempt = 0;
 
-    public string base_url { get; private set; default = ""; }
-    public string password { get; private set; default = ""; }
-    public OpenCodeServerStatus status { get; private set; default = OpenCodeServerStatus.STOPPED; }
-
-    // URL извлечён из stdout — сервис-слой должен сделать health-check и вызвать mark_ready ()
-    public signal void url_detected (string url);
-    public signal void status_changed (OpenCodeServerStatus status);
-    public signal void process_exited (int code);
-    public signal void start_error (string message);
+    public string base_url { get; protected set; default = ""; }
+    public string password { get; protected set; default = ""; }
+    // сигналы url_detected / status_changed / endpoint_lost / start_error
+    // объявлены в OpenCodeEndpointProvider и наследуются — здесь эмитятся
+    public OpenCodeServerStatus status { get; protected set; default = OpenCodeServerStatus.STOPPED; }
 
     public OpenCodeServer (WindowSession session) {
         this.session = session;
@@ -185,7 +176,7 @@ public class Iide.OpenCodeServer : GLib.Object {
         base_url = "";
 
         logger.info (LOG_DOMAIN, "Процесс opencode завершился (код %d)".printf (code));
-        process_exited (code);
+        endpoint_lost (code);
 
         var was_active = status == OpenCodeServerStatus.READY || status == OpenCodeServerStatus.STARTING;
         if (!user_stopping && was_active) {
@@ -216,31 +207,9 @@ public class Iide.OpenCodeServer : GLib.Object {
     // Вспомогательные
     // ---------------------------------------------------------------
 
+    // поиск бинарника — общий помощник OpenCodeBinary (в OpenCodeDiscovery.vala)
     private string? locate_binary () {
-        var settings = SettingsService.get_instance ();
-        var custom = settings.opencode_binary_path;
-        if (custom != null && custom != "") {
-            if (FileUtils.test (custom, FileTest.IS_REGULAR | FileTest.IS_EXECUTABLE)) {
-                return custom;
-            }
-            logger.warning (LOG_DOMAIN, "Указанный бинарник opencode недоступен: " + custom);
-        }
-        var found = Environment.find_program_in_path ("opencode");
-        if (found != null) {
-            return found;
-        }
-        // известная раскладка mise и типичные пользовательские пути
-        string[] fallbacks = {
-            Path.build_filename (Environment.get_home_dir (), ".local/share/mise/shims/opencode"),
-            Path.build_filename (Environment.get_home_dir (), ".local/bin/opencode"),
-            "/usr/local/bin/opencode",
-        };
-        foreach (var candidate in fallbacks) {
-            if (FileUtils.test (candidate, FileTest.IS_REGULAR | FileTest.IS_EXECUTABLE)) {
-                return candidate;
-            }
-        }
-        return null;
+        return OpenCodeBinary.find (logger);
     }
 
     private string generate_password () {

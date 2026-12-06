@@ -21,9 +21,14 @@ public class Iide.OpenCodeService : GLib.Object {
     private weak LoggerService logger;
 
     public OpenCodeServer server { get; private set; }
+    public OpenCodeDiscovery discovery { get; private set; }
     public OpenCodeClient client { get; private set; }
     public OpenCodeEventStream event_stream { get; private set; }
     public OpenCodeChatModel chat_model { get; private set; }
+
+    // активный поставщик эндпоинта (server или discovery — по opencode-server-mode)
+    private OpenCodeEndpointProvider? provider = null;
+    private string active_mode = ""; // режим, под который реально переключены подключения
 
     public string current_session_id { get; private set; default = ""; }
 
@@ -102,11 +107,20 @@ public class Iide.OpenCodeService : GLib.Object {
         this.client = new OpenCodeClient (logger);
         this.event_stream = new OpenCodeEventStream (client, logger);
         this.chat_model = new OpenCodeChatModel (session);
+        this.discovery = new OpenCodeDiscovery (logger, client);
 
-        server.url_detected.connect ((url) => {
-            verify_health.begin (url);
+        wire_provider (server);
+        wire_provider (discovery);
+        wire_service_signals ();
+    }
+
+    // оба поставщика эндпоинта (выделенный serve / общий сервис) подключаются
+    // одинаково — выбор режима происходит в ensure_running
+    private void wire_provider (OpenCodeEndpointProvider p) {
+        p.url_detected.connect ((url) => {
+            verify_health.begin (url, p);
         });
-        server.status_changed.connect ((status) => {
+        p.status_changed.connect ((status) => {
             switch (status) {
             case OpenCodeServerStatus.STARTING:
                 set_state (OpenCodeState.STARTING);
@@ -126,7 +140,7 @@ public class Iide.OpenCodeService : GLib.Object {
                 break;
             }
         });
-        server.process_exited.connect (() => {
+        p.endpoint_lost.connect ((code) => {
             event_stream.stop ();
             client.clear_endpoint ();
             compacting.clear ();
@@ -135,10 +149,14 @@ public class Iide.OpenCodeService : GLib.Object {
                 chat_model.add_note (_("Сервер OpenCode завершился"));
             }
         });
-        server.start_error.connect ((message) => {
+        p.start_error.connect ((message) => {
             chat_model.add_note (message);
         });
+    }
 
+    // собственная сигнальная обвязка сервисного слоя — один раз из конструктора
+    // (event_stream.event, восстановление сессии, ответы форм/разрешений)
+    private void wire_service_signals () {
         event_stream.event.connect ((type, data, source) => {
             chat_model.handle_event (type, data, source);
             switch (type) {
@@ -311,6 +329,8 @@ public class Iide.OpenCodeService : GLib.Object {
     // ---------------------------------------------------------------
 
     // Гарантирует, что API доступен. Ждёт завершения запуска (до 20 с).
+    // Режим выбора эндпоинта — opencode-server-mode: «shared» — общий фоновый
+    // сервис (сессии видны и TUI/CLI), «dedicated» — свой serve на окно.
     public async bool ensure_running () {
         var settings = SettingsService.get_instance ();
         if (!settings.opencode_enabled) {
@@ -318,25 +338,50 @@ public class Iide.OpenCodeService : GLib.Object {
             set_state (OpenCodeState.FAILED);
             return false;
         }
+        var mode = settings.opencode_server_mode == "dedicated" ? "dedicated" : "shared";
+        if (mode != active_mode) {
+            // настройка сменилась — отвязываемся от прежнего поставщика
+            if (provider != null) {
+                event_stream.stop ();
+                provider.stop ();
+                client.clear_endpoint ();
+                running_session_id = "";
+            }
+            if (mode == "dedicated") {
+                provider = (OpenCodeEndpointProvider) server;
+            } else {
+                provider = (OpenCodeEndpointProvider) discovery;
+            }
+            active_mode = mode;
+            logger.info (LOG_DOMAIN, "Поставщик эндпоинта: %s".printf (
+                mode == "dedicated" ? "выделенный serve" : "общий сервис"));
+        }
         if (_state == OpenCodeState.CONNECTED || _state == OpenCodeState.BUSY) {
             return true;
         }
-        yield server.start ();
+        yield provider.start ();
 
         int waited = 0;
-        while (server.status == OpenCodeServerStatus.STARTING && waited < START_TIMEOUT_MS) {
+        while (provider.status == OpenCodeServerStatus.STARTING && waited < START_TIMEOUT_MS) {
             yield delay_ms (200);
             waited += 200;
         }
         return _state == OpenCodeState.CONNECTED || _state == OpenCodeState.BUSY;
     }
 
-    private async void verify_health (string url) {
-        client.set_endpoint (url, server.password);
+    private async void verify_health (string url, OpenCodeEndpointProvider p) {
+        // гонка при смене режима: событие от прежнего поставщика игнорируем
+        if (p != provider) {
+            return;
+        }
+        client.set_endpoint (url, p.password);
         bool ok = yield client.health_check ();
+        if (p != provider) {
+            return;
+        }
         if (ok) {
             logger.info (LOG_DOMAIN, "Health-check пройден: " + url);
-            server.mark_ready ();
+            p.mark_ready ();
             event_stream.start (url);
             if (restored_pending) {
                 replay_restored.begin ();
@@ -348,23 +393,35 @@ public class Iide.OpenCodeService : GLib.Object {
             }
         } else {
             logger.error (LOG_DOMAIN, "Health-check /api/info не прошёл");
-            server.stop ();
+            p.stop ();
             set_state (OpenCodeState.FAILED);
         }
     }
 
     public void stop_server () {
+        // в shared-режиме это «отключиться»: сервис-процесс нам не принадлежит —
+        // не убиваем; гасим оба поставщика — активный всегда среди них
         server.stop ();
+        discovery.stop ();
     }
 
     public void shutdown () {
         event_stream.stop ();
         server.stop ();
+        discovery.stop ();
     }
 
     // ---------------------------------------------------------------
     // Работа с сессиями и промптами
     // ---------------------------------------------------------------
+
+    // Создание сессии: в shared-режиме location передаётся явно в теле —
+    // cwd общего сервиса не имеет отношения к проекту; в dedicated cwd сервера
+    // и есть корень проекта, location не нужен
+    private async string? create_project_session (string agent) {
+        string? dir = active_mode == "shared" ? session.get_project_root_path () : null;
+        return yield client.create_session (agent, dir);
+    }
 
     public async void send_prompt (string text) {
         var trimmed = text.strip ();
@@ -376,7 +433,7 @@ public class Iide.OpenCodeService : GLib.Object {
             return;
         }
         if (current_session_id == "") {
-            var sid = yield client.create_session (current_agent);
+            var sid = yield create_project_session (current_agent);
             if (sid == null) {
                 chat_model.add_note (_("Не удалось создать сессию"));
                 return;
@@ -395,7 +452,7 @@ public class Iide.OpenCodeService : GLib.Object {
             // ID мог достаться от прежнего запуска opencode (сессии хранятся в
             // глобальном стораже) или оказаться валидным для другого сервера —
             // пересоздаём сессию один раз и повторяем отправку
-            var fresh_sid = yield client.create_session (current_agent);
+            var fresh_sid = yield create_project_session (current_agent);
             if (fresh_sid != null) {
                 current_session_id = fresh_sid;
                 restored_pending = false;
@@ -794,7 +851,7 @@ public class Iide.OpenCodeService : GLib.Object {
             return true;
         }
         if (current_session_id == "") {
-            var sid = yield client.create_session (current_agent);
+            var sid = yield create_project_session (current_agent);
             if (sid == null) {
                 chat_model.add_note (_("Не удалось создать сессию"));
                 return true;

@@ -174,5 +174,15 @@
 			<summary>OpenCode binary path</summary>
 			<description>Custom path to the opencode executable (empty = search in PATH)</description>
 		</key>
+
+		<key name="opencode-server-mode" type="s">
+			<choices>
+				<choice value="shared"/>
+				<choice value="dedicated"/>
+			</choices>
+			<default>'shared'</default>
+			<summary>OpenCode server mode</summary>
+			<description>Whether to connect to the shared background service (sessions shared with TUI/CLI) or to run a dedicated 'opencode serve' per window</description>
+		</key>
 	</schema>
 </schemalist>

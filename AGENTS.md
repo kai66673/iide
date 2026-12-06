@@ -66,4 +66,10 @@ README examples use `builddir/`; the `.vscode` tasks (`Build Iide` / `Run Iide` 
 
 - `symbols/` icons are **generated at build time**: `symbols/export_glyph.py` (meson `custom_target`) turns `symbols/icons.json` + `symbols/fonts/SYMBOLIC.ttf` into SVGs and a gresource (`symbols_res`), which is wired into the executable in `src/meson.build`. Requires `python3`.
 - `meson install` (prefix `/usr/local`, needs sudo — the script handles `SUDO_USER`) runs a generated install script (`scripts/install-local-settings.sh.in`) that also copies the GSettings schema and icons into `~/.local/share` **without** sudo semantics; the source XML/SVGs are read from the source tree via `@SOURCE_DATA_DIR@` (build dir contains no sources). GIO picks up `~/.local/share/glib-2.0/schemas` automatically — no `XDG_DATA_DIRS` needed (verified).
+- GSchema changes need a manual recompile: the ninja target `data/gschemas.compiled`
+  has no tracked inputs (`gnome.compile_schemas` is handed a directory), so editing
+  `data/org.github.kai66673.iide.gschema.xml` does **not** trigger a rebuild — run
+  `cd build && glib-compile-schemas --targetdir data ../data` after schema edits.
+  Enumeration choices in the schema XML use the attribute form `<choice value="x"/>`,
+  not the dconf-dump form `<choice>'x'</choice>`.
 - Run-without-install works out of the box: `gnome.compile_schemas(build_by_default: true)` in `data/meson.build` emits `build/data/gschemas.compiled`, and `SettingsService.load_settings()` (Vala) self-locates it — search order: default source → `gschemas.compiled` in `builddir/data` (exe-relative via `/proc/self/exe`) → `Config.DATADIR/glib-2.0/schemas`. So plain `./builddir/src/iide` works with nothing installed. Note: the GResource schema trick (`/glib/schemas` blobs) **does not work on glib >= 2.90** — that mechanism was removed from both libgio and glib-compile-resources (`--schemalang`, `preprocess="glib-compile-schemas"` are gone). The previously tracked `data/gschemas.compiled` was a stale leftover of that old pattern and was deleted.

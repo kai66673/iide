@@ -54,6 +54,7 @@ iide_sources = [
     'Widgets/Panels/DapCallStack/DapCallStackWidget.vala',
     'Widgets/Panels/DapCallStack/DapCallStackPanel.vala',
     'Services/OpenCode/OpenCodeServer.vala',
+    'Services/OpenCode/OpenCodeDiscovery.vala',
     'Services/OpenCode/OpenCodeClient.vala',
     'Services/OpenCode/OpenCodeEventStream.vala',
     'Services/OpenCode/OpenCodeChatModel.vala',

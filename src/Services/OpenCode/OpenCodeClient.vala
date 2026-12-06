@@ -118,6 +118,9 @@ public class Iide.OpenCodeClient : GLib.Object {
     public bool has_endpoint { get { return base_url != ""; } }
     // projectID из последнего ответа create_session (нужен до первой активности)
     public string project_id_hint { get; private set; default = ""; }
+    // версия сервера из последнего успешного health-check (/api.info "version") —
+    // индикатор режима общего сервиса и сверка со stale-регистрацией
+    public string server_version { get; private set; default = ""; }
 
     public OpenCodeClient (LoggerService logger) {
         this.logger = logger;
@@ -207,16 +210,34 @@ public class Iide.OpenCodeClient : GLib.Object {
 
     public async bool health_check () {
         var root = yield request_json ("GET", "/api/info", null);
-        return root != null;
+        if (root == null) {
+            return false;
+        }
+        if (root.get_node_type () == Json.NodeType.OBJECT) {
+            var v = string_member (root.get_object (), "version");
+            if (v != null && v != "") {
+                server_version = v;
+            }
+        }
+        return true;
     }
 
-    // agent — режим (build/plan), сразу при создании сессии
-    public async string? create_session (string? agent = null) {
+    // agent — режим (build/plan), сразу при создании сессии.
+    // location_dir — явный location для общего сервиса (его cwd не привязан
+    // к проекту); для выделенного serve обычно null — сервер уже в проекте
+    public async string? create_session (string? agent = null, string? location_dir = null) {
         var builder = new Json.Builder ();
         builder.begin_object ();
         if (agent != null && agent != "") {
             builder.set_member_name ("agent");
             builder.add_string_value (agent);
+        }
+        if (location_dir != null && location_dir != "") {
+            builder.set_member_name ("location");
+            builder.begin_object ();
+            builder.set_member_name ("directory");
+            builder.add_string_value (location_dir);
+            builder.end_object ();
         }
         builder.end_object ();
         var generator = new Json.Generator ();

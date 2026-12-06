@@ -35,8 +35,14 @@
     (`integration.updated`, `provider.updated`, `model.updated`, ...).
 - **Прочее**: `GET /api/model` пуст без настроенных провайдеров — селектор
   моделей берём из сервера; `GET /api/agent` отдаёт агентов (build и т.д.);
-  `GET /api/info` — version/pid/urls; общий фоновый сервис (порт 4096) требует
-  неизвестный нам пароль → **в iide используем выделенный `serve` на окно**.
+  `GET /api/info` — version/pid/urls.
+- **Общий фоновый сервис (проверено 06.12.2026, прежний вывод был неверен)**:
+  он регистрируется в `$XDG_STATE_HOME/opencode/service.json` —
+  `{"id","version","url","pid","password"}`, пароль там открытый (файл
+  пользовательский). Basic-auth с ним валиден сразу (curl, v2.4.5:
+  `opencode:<password>` → `/api/info` ок, пустой username — 401).
+  В iide общий сервис — режим по умолчанию (`opencode-server-mode=shared`),
+  выделенный `serve` оставлен опцией (`dedicated`).
 
 ## Живой прогон curl (v2.4.5, промпт через strata-стрим, 05.12.2026)
 
@@ -165,9 +171,8 @@
   lenient-парсинг, пиннинг dev-версии 2.4.5, smoke-тест `/api/info`
 - **Обрыв SSE** — events имеют `durable.seq`: replay поseq-ам после
   переподключения (механику уточнить в M1)
-- **Многооконность** — один `serve` на окно/проект (общий фоновый сервис
-  недоступен из-за неизвестного пароля); обе вкладки окна (натив+TUI) делят
-  свой сервер
+- **Многооконность** — в shared-режиме все окна iide (и TUI/CLI) делят один
+  общий сервис; в dedicated — один `serve` на окно/проект
 
 ## OpenAPI: точные контракты (serve отдаёт /openapi.json, 2.4.5: 166 путей, 593 схемы)
 
@@ -310,3 +315,59 @@
   попытки по 120мс, выходя при реальном page_size (скролл в низ), уходе
   пользователя от низа или 40 попытках. Streaming-follow (60px) не тронут
 - [ ] (опция) fallback-TUI вкладка
+
+## M3: общий фоновый сервис (06.12.2026)
+
+Цель — сессии iide и TUI/CLI становятся общими: iide подключается к тому же
+фоновому сервису, к которому подключается TUI (не поднимает свой `serve`).
+
+### Проверенные факты shared-режима (curl + harness, v2.4.5)
+
+- Регистрация общего сервиса: `$XDG_STATE_HOME/opencode/service.json` =
+  `{id, version, url, pid, password}`; Basic-auth паролем из файла работает.
+- `GET /api/session` поддерживает серверные фильтры `?directory=`/`?project=`
+  (пока используем глобальный список + пометку in_project, как в dedicated).
+- `POST /api/session` принимает `location.directory` в теле (в dedicated cwd
+  сервера = проект, там location не шлём).
+- SSE `GET /api/event` на shared-сервере глобален (все location'ы): кадры несут
+  `location` и `data.sessionID` — фильтрация ChatModel по sessionID достаточна.
+- Проживание регистрации после kill сервиса: файл остаётся stale — лечится
+  проверкой pid + health-check'ом, перезапуск «opencode service start».
+- **Build-кворк:** у ninja-цели `data/gschemas.compiled` нет отслеживаемых
+  входов (gnome.compile_schemas подаёт директорию) — после правки gschema XML
+  пересобирать вручную: `cd build && glib-compile-schemas --targetdir data ../data`.
+  Синтаксис enum-choices в схеме: `<choice value="shared"/>` (атрибут value!).
+
+### Реализовано (M3.1 + M3.2)
+
+- [x] Интерфейс `OpenCodeEndpointProvider` (base_url/password/status + сигналы
+      url_detected/status_changed/endpoint_lost/start_error; свойства с
+      `protected set` — Валa не принимает `private set` у реализации
+      интерфейсного read-only, сигналы в классе не дублируем — наследуются)
+- [x] `OpenCodeDiscovery` (новый файл): чтение регистрации; валидация pid
+      (`/proc/<pid>`) + `GET /api/info` общим клиентом; при отсутствии/
+      неживости — `opencode service start` (фолбэк `serve --service` detached)
+      и поллинг регистрации до 20 c; FileMonitor на КАТАЛОГЕ регистрации
+      (атомарная перезапись файла монитор файла не переживает) + дебаунс-ресинк
+      при смене id/url/пароля; таймер живучести pid 10 c; stop() = «отключиться»,
+      чужой процесс не убиваем. `OpenCodeServerStatus` и `OpenCodeBinary.find`
+      переехали в этот файл (OpenCodeServer тянет WindowSession — изолированно
+      не скомпилировать)
+- [x] `OpenCodeServer`: реализует провайдер-контракт, `process_exited` →
+      `endpoint_lost`, поиск бинаря — общий `OpenCodeBinary.find`
+- [x] `OpenCodeService`: два поставщика (server + discovery), режим из
+      `opencode-server-mode`, переключение режима на лету в ensure_running
+      (обрыв старого поставщика + rewire); verify_health с привязкой к
+      поставщику (гонка смены режима игнорируется); stop/shutdown гасят оба
+- [x] `OpenCodeClient`: `server_version` из `/api/info`; `create_session`
+      с `location.directory` (в shared передаём корень проекта)
+- [x] GSchema `opencode-server-mode` (shared|dedicated, default shared) +
+      SettingsService + ComboRow в Preferences
+- [x] Живой harness (одиночный запуск, вне main-приложения): discovery→READY,
+      глобальный список сессий (TUI-сессия «mc» видна), создание сессии с
+      location, SSE-события до `session.execution.succeeded`, удаление — ок
+- [ ] M3.3 (полировка): пометки «из другой сессии/клиента» на `session.inbox.*`
+      и permission-карточки для сессий, поднятых не из iide; индикатор версии
+      общего сервиса в шапке
+- [ ] Flatpak: общий сервис из песочницы недоступен (ни файл регистрации, ни
+      бинарник хоста) — в flatpak работает только dedicated

@@ -416,6 +416,17 @@ public class Iide.SettingsService : Object {
         }
     }
 
+    // "shared" — общий фоновый сервис opencode (сессии общие с TUI/CLI),
+    // "dedicated" — выделенный 'opencode serve' на окно
+    public string opencode_server_mode {
+        owned get {
+            return settings.get_string ("opencode-server-mode");
+        }
+        set {
+            settings.set_string ("opencode-server-mode", value);
+        }
+    }
+
     public void add_recent_project (string path) {
         var projects = new List<string> ();
         projects.prepend (path);
