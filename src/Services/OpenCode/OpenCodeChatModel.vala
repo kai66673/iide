@@ -857,7 +857,9 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     // доставка steer-сообщения: открытые части закрываем, их продолжение
     // начнётся ниже пузырька новыми айтемами (дельты той же пары key'а)
     private void freeze_open_parts () {
+        bool closed = false;
         if (current_text != null && current_text_key != "") {
+            closed = true;
             split_parts.add (current_text_key);
             logger.debug (LOG_DOMAIN, "Steer: текстовая часть %s закрыта границей доставки"
                 .printf (current_text_key));
@@ -872,11 +874,17 @@ public class Iide.OpenCodeChatModel : GLib.Object {
                 }
                 current_reasoning.content_changed ();
             }
+            closed = true;
             split_parts.add (current_reasoning_key);
             logger.debug (LOG_DOMAIN, "Steer: часть размышлений %s закрыта границей доставки"
                 .printf (current_reasoning_key));
             current_reasoning = null;
             reasoning_started_us = 0;
+        }
+        if (!closed) {
+            // на границе не было открытых частей (обычно доставка приходится на
+            // конец шага) — резать нечего, новые части сами встанут ниже пузырька
+            logger.debug (LOG_DOMAIN, "Steer: на границе доставки открытых частей нет");
         }
     }
 
@@ -1151,6 +1159,11 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         }
         ChatUserItem? bubble = pending_bubbles.get (inbox_id);
         if (bubble == null) {
+            // нет в pending — либо пузырёк не регистрировался (в момент отправки
+            // exec_running был ложен, т.е. доставка вне исполнения), либо он уже
+            // устоялся на прошлой границе
+            logger.debug (LOG_DOMAIN, "Steer: пузырька %s в pending нет — перенос не применяется"
+                .printf (inbox_id));
             return;
         }
         pending_bubbles.unset (inbox_id);
@@ -1175,6 +1188,11 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             }
             items.append (b);
             history_replaced ();
+        } else {
+            // положительное подтверждение: пузырёк уже стоит последним — переносить
+            // нечего, значит всё добавленное после доставки и так окажется ниже
+            logger.debug (LOG_DOMAIN, "Steer: пузырёк %s уже последний (#%u), перенос не требуется"
+                .printf (inbox_id, items.get_n_items () - 1));
         }
         freeze_open_parts ();
     }
