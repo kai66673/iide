@@ -1125,15 +1125,30 @@ private class Iide.OpenCodeAskSelectionAction : Iide.AppAction {
             return;
         }
         var view = win.get_active_source_view ();
-        if (view == null || !view.uri.has_prefix ("file://")) {
+        if (view == null) {
+            win.session.logger_service.warning ("OPENCODE",
+                "Контекстный экшен: нет активного редактора");
+            return;
+        }
+        if (!view.uri.has_prefix ("file://")) {
+            win.session.logger_service.warning ("OPENCODE",
+                "Контекстный экшен: редактор не файл: " + view.uri);
             return;
         }
         int start_line;
         int end_line;
-        if (!Iide.OpenCodeAskHelper.selection_range (view, out start_line, out end_line)) {
+        bool selected = Iide.OpenCodeAskHelper.selection_range (view,
+                                                                out start_line, out end_line);
+        if (!selected) {
             start_line = Iide.OpenCodeAskHelper.cursor_line (view);
             end_line = start_line;
         }
+        win.session.logger_service.info ("OPENCODE",
+            "Контекстный экшен: %s, %s, строки %d-%d%s".printf (
+                kind == Iide.OpenCodeAskKind.REFACTOR ? "refactor" : "explain",
+                selected ? "выделение" : "строка под курсором",
+                start_line, end_line,
+                view.buffer.get_modified () ? ", буфер не сохранён" : ""));
         win.session.opencode_service.ask_about_range (view.uri, start_line, end_line,
                                                       kind, "", view.buffer.get_modified ());
         win.reveal_opencode_panel ();
@@ -1173,6 +1188,8 @@ private class Iide.OpenCodeFixDiagnosticsAction : Iide.AppAction {
             return;
         }
         var diags = Iide.OpenCodeAskHelper.diagnostics_for_uri (win.session, view.uri);
+        win.session.logger_service.info ("OPENCODE",
+            "Диагностики файла для запроса: %d (%s)".printf (diags.size, view.uri));
         if (diags.is_empty) {
             win.session.opencode_service.chat_model.add_note (
                 _("🩹 Диагностик в этом файле нет — править нечего"));
@@ -1190,6 +1207,9 @@ private class Iide.OpenCodeFixDiagnosticsAction : Iide.AppAction {
             start_line = 0;     // 0 — приложить файл целиком (без ?start=&end=)
             end_line = 0;
         }
+        win.session.logger_service.info ("OPENCODE",
+            "Диапазон вложения для диагностик: %s".printf (
+                start_line > 0 ? "%d-%d".printf (start_line, end_line) : "весь файл"));
         win.session.opencode_service.chat_model.add_note (
             _("🩹 Диагностик в файле: %d").printf (diags.size));
         win.session.opencode_service.ask_about_range (view.uri, start_line, end_line,
