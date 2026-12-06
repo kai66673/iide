@@ -322,6 +322,24 @@ public class Iide.OpenCodeChatModel : GLib.Object {
     // отправки (id генерируется клиентом), серверное эхо session.inbox.enqueued
     // с тем же inboxID пропускается, внешние (TUI/CLI) — добавляются
     private Gee.HashSet<string> user_msg_ids;
+    // части ответа адресуются парой (assistantMessageID, ordinal): ключ →
+    // айтем, которому сейчас принадлежат дельты этой части
+    private Gee.HashMap<string, ChatTextItem> text_parts;
+    private Gee.HashMap<string, ChatReasoningItem> reasoning_parts;
+    // ключи частей, открытых на момент доставки steer-сообщения: следующая
+    // дельта такой части продолжает её НОВЫМ айтемом ниже пузырька
+    private Gee.HashSet<string> split_parts;
+    // пузырьки, добавленные до доставки (свои при send_prompt, внешние при
+    // inbox.enqueued): id сообщения → айтем; на inbox.delivered пузырёк
+    // переставляется на границу шага — там сообщение увиделась модель
+    private Gee.HashMap<string, ChatUserItem> pending_bubbles;
+    // идёт ли исполнение (нужно, чтобы отличать steer от обычного send)
+    private bool exec_running = false;
+    // идем ли историю (replay) — восстановленные пузырьки не должны участвовать
+    // в перестановке steer-границы
+    private bool replaying = false;
+    private string current_text_key = "";
+    private string current_reasoning_key = "";
     private uint refresh_source_id = 0;
 
     public OpenCodeChatModel (WindowSession session) {
@@ -330,6 +348,10 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         this.items = new GLib.ListStore (typeof (ChatItemBase));
         this.tool_items = new Gee.HashMap<string, ChatToolItem> ();
         this.user_msg_ids = new Gee.HashSet<string> ();
+        this.text_parts = new Gee.HashMap<string, ChatTextItem> ();
+        this.reasoning_parts = new Gee.HashMap<string, ChatReasoningItem> ();
+        this.split_parts = new Gee.HashSet<string> ();
+        this.pending_bubbles = new Gee.HashMap<string, ChatUserItem> ();
     }
 
     public void attach_session (string sid) {
@@ -340,6 +362,13 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         items.remove_all ();
         tool_items.clear ();
         user_msg_ids.clear ();
+        text_parts.clear ();
+        reasoning_parts.clear ();
+        split_parts.clear ();
+        pending_bubbles.clear ();
+        exec_running = false;
+        current_text_key = "";
+        current_reasoning_key = "";
         current_text = null;
         current_reasoning = null;
         current_status = null;
@@ -350,7 +379,13 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         if (msg_id != null && msg_id != "") {
             user_msg_ids.add (msg_id);
         }
-        add_item (new ChatUserItem (text));
+        var bubble = new ChatUserItem (text);
+        add_item (bubble);
+        // steer: сообщение отправлено посреди исполнения — модель увидит его
+        // только на границе шага, туда пузырёк и переедет на inbox.delivered
+        if (exec_running && !replaying && msg_id != null && msg_id != "") {
+            pending_bubbles[msg_id] = bubble;
+        }
     }
 
     // session.inbox.enqueued: item.type == "user", text в item.payload.text.
@@ -374,13 +409,18 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             user_msg_ids.add (inbox_id);
         }
         if (text != "") {
-            add_item (new ChatUserItem (text));
+            var bubble = new ChatUserItem (text);
+            add_item (bubble);
+            if (exec_running && inbox_id != "") {
+                pending_bubbles[inbox_id] = bubble;
+            }
         }
     }
 
     // Заполнение списка разложенной историей из REST (см. OpenCodeClient.list_messages)
     public void replay (Gee.ArrayList<OpenCodeHistoryPart> parts) {
         new_conversation ();
+        replaying = true;
         foreach (var p in parts) {
             switch (p.role) {
             case "user":
@@ -421,6 +461,7 @@ public class Iide.OpenCodeChatModel : GLib.Object {
             }
         }
         logger.info (LOG_DOMAIN, "История подгружена: частей %d, сессия %s".printf (parts.size, session_id));
+        replaying = false;
         history_replaced ();
     }
 
@@ -446,61 +487,111 @@ public class Iide.OpenCodeChatModel : GLib.Object {
 
         switch (type) {
         case "session.execution.started":
+            exec_running = true;
             close_open_items ();
             current_text = null;
             current_reasoning = null;
+            current_text_key = "";
+            current_reasoning_key = "";
             current_usage = null;
             var status = new ChatStatusItem (_("Выполняется…"));
             current_status = status;
             add_item (status);
             break;
         case "session.execution.succeeded":
+            exec_running = false;
+            pending_bubbles.clear ();
+            split_parts.clear ();
             close_open_items ();
             finish_status (_("Готово"));
             break;
         case "session.execution.failed":
+            exec_running = false;
+            pending_bubbles.clear ();
+            split_parts.clear ();
             close_open_items ();
             finish_status (_("Ошибка"));
             break;
         case "session.execution.interrupted":
+            exec_running = false;
+            pending_bubbles.clear ();
+            split_parts.clear ();
             close_open_items ();
             finish_status (_("Прервано"));
             break;
         case "session.inbox.enqueued":
             add_inbox_user_message (data);
             break;
-        case "session.text.started":
+        case "session.inbox.delivered":
+            settle_bubble (str_member (data, { "inboxID" }) ?? "");
+            break;
+        case "session.text.started": {
             var assistant = new ChatTextItem ();
             current_text = assistant;
+            current_text_key = part_key (data);
             add_item (assistant);
+            if (current_text_key != "") {
+                text_parts[current_text_key] = assistant;
+            }
             break;
+        }
         case "session.text.delta":
-            append_delta (ref current_text, data, false);
+            append_text_delta (data);
             break;
-        case "session.text.ended":
-            current_text = null;
+        case "session.text.ended": {
+            string tk = part_key (data);
+            if (tk != "") {
+                text_parts.unset (tk);
+                split_parts.remove (tk);
+                if (tk == current_text_key) {
+                    current_text = null;
+                    current_text_key = "";
+                }
+            } else {
+                current_text = null;
+            }
             break;
-        case "session.reasoning.started":
+        }
+        case "session.reasoning.started": {
             var reasoning = new ChatReasoningItem ();
             current_reasoning = reasoning;
+            current_reasoning_key = part_key (data);
             reasoning_started_us = GLib.get_monotonic_time ();
             add_item (reasoning);
+            if (current_reasoning_key != "") {
+                reasoning_parts[current_reasoning_key] = reasoning;
+            }
             break;
+        }
         case "session.reasoning.delta":
             append_reasoning_delta (data);
             break;
-        case "session.reasoning.ended":
-            if (current_reasoning != null) {
-                current_reasoning.running = false;
-                if (reasoning_started_us > 0) {
-                    current_reasoning.duration_ms =
-                        (GLib.get_monotonic_time () - reasoning_started_us) / 1000;
-                }
-                current_reasoning.content_changed ();
+        case "session.reasoning.ended": {
+            string rk = part_key (data);
+            var it = rk != "" ? reasoning_parts.get (rk) : current_reasoning;
+            if (it == null) {
+                it = current_reasoning;
             }
-            current_reasoning = null;
+            if (it != null && it.running) {
+                it.running = false;
+                if (it.duration_ms == 0 && reasoning_started_us > 0) {
+                    it.duration_ms = (GLib.get_monotonic_time () - reasoning_started_us) / 1000;
+                }
+                it.content_changed ();
+            }
+            if (rk != "") {
+                reasoning_parts.unset (rk);
+                split_parts.remove (rk);
+                if (rk == current_reasoning_key) {
+                    current_reasoning = null;
+                    current_reasoning_key = "";
+                }
+            } else {
+                current_reasoning = null;
+            }
             reasoning_started_us = 0;
             break;
+        }
         case "session.tool.input.started":
         case "session.tool.called":
         case "session.tool.progress":
@@ -629,34 +720,148 @@ public class Iide.OpenCodeChatModel : GLib.Object {
         }
     }
 
-    // дельта размышлений — в текущую Thinking-карточку (создаёт, если потеряли started)
+    // дельта размышлений — в айтем своей части (assistantMessageID:ordinal),
+    // создаёт, если started потеряли или часть уже разрезана границей доставки
     private void append_reasoning_delta (Json.Object? data) {
         var delta = str_member (data, { "text", "delta", "content" });
         if (delta == null) {
             return;
         }
-        if (current_reasoning == null) {
-            var r = new ChatReasoningItem ();
-            current_reasoning = r;
-            add_item (r);
+        string key = part_key (data);
+        ChatReasoningItem? item = null;
+        if (key != "") {
+            if (split_parts.contains (key)) {
+                item = new ChatReasoningItem ();
+                reasoning_parts[key] = item;
+                add_item (item);
+                reasoning_started_us = GLib.get_monotonic_time ();
+                split_parts.remove (key);
+            } else {
+                item = reasoning_parts.get (key);
+            }
         }
-        current_reasoning.append_delta (delta);
+        if (item == null) {
+            item = current_reasoning;
+            if (item == null) {
+                item = new ChatReasoningItem ();
+                add_item (item);
+                reasoning_started_us = GLib.get_monotonic_time ();
+            }
+        }
+        current_reasoning = item;
+        current_reasoning_key = key;
+        item.append_delta (delta);
     }
 
-    private void append_delta (ref weak ChatTextItem? target, Json.Object? data, bool create_if_missing) {
+    // дельта текста ассистента — маршрутизируется по ключу части, чтобы
+    // «разрезанная» границей доставки часть продолжалась новым айтемом
+    private void append_text_delta (Json.Object? data) {
         var delta = str_member (data, { "text", "delta", "content" });
         if (delta == null) {
             return;
         }
-        var item = target;
-        if (item == null && create_if_missing) {
-            item = new ChatTextItem ();
-            target = item;
-            add_item (item);
+        string key = part_key (data);
+        ChatTextItem? item = null;
+        if (key != "") {
+            if (split_parts.contains (key)) {
+                item = new ChatTextItem ();
+                text_parts[key] = item;
+                add_item (item);
+                split_parts.remove (key);
+            } else {
+                item = text_parts.get (key);
+            }
         }
-        if (item != null) {
-            item.append_delta (delta);
+        if (item == null) {
+            item = current_text;
+            if (item == null) {
+                item = new ChatTextItem ();
+                add_item (item);
+            }
         }
+        current_text = item;
+        current_text_key = key;
+        item.append_delta (delta);
+    }
+
+    // ключ части ответа: (assistantMessageID, ordinal) — стабильный адрес
+    // одной и той же текстовой/размышительной части в SSE-потоке
+    private string part_key (Json.Object? data) {
+        if (data == null || !data.has_member ("assistantMessageID")) {
+            return "";
+        }
+        var n = data.get_member ("assistantMessageID");
+        if (n.get_value_type () != typeof (string)) {
+            return "";
+        }
+        string ord = "";
+        if (data.has_member ("ordinal")) {
+            var on = data.get_member ("ordinal");
+            if (on.get_value_type () == typeof (int64)) {
+                ord = on.get_int ().to_string ();
+            } else if (on.get_value_type () == typeof (double)) {
+                ord = ((int64) on.get_double ()).to_string ();
+            }
+        }
+        return n.get_string () + ":" + ord;
+    }
+
+    // доставка steer-сообщения: открытые части закрываем, их продолжение
+    // начнётся ниже пузырька новыми айтемами (дельты той же пары key'а)
+    private void freeze_open_parts () {
+        if (current_text != null && current_text_key != "") {
+            split_parts.add (current_text_key);
+            current_text = null;
+        }
+        if (current_reasoning != null && current_reasoning_key != "") {
+            if (current_reasoning.running) {
+                current_reasoning.running = false;
+                if (reasoning_started_us > 0) {
+                    current_reasoning.duration_ms =
+                        (GLib.get_monotonic_time () - reasoning_started_us) / 1000;
+                }
+                current_reasoning.content_changed ();
+            }
+            split_parts.add (current_reasoning_key);
+            current_reasoning = null;
+            reasoning_started_us = 0;
+        }
+    }
+
+    // пузырёк, добавленный в момент отправки, переезжает на границу шага —
+    // туда, где сообщение действительно увидела модель: всё, что добавилось
+    // после пузырька, относится к шагам ДО доставки, значит оно должно быть
+    // выше, а пузырёк — последним из «увиденного»
+    private void settle_bubble (string inbox_id) {
+        if (inbox_id == "") {
+            return;
+        }
+        ChatUserItem? bubble = pending_bubbles.get (inbox_id);
+        if (bubble == null) {
+            return;
+        }
+        pending_bubbles.unset (inbox_id);
+        // bubble != null проверен выше
+        ChatUserItem b = (ChatUserItem) bubble;
+        uint pos;
+        if (items.find (b, out pos) && pos != items.get_n_items () - 1) {
+            // разовое remove+insert (замена позиции) в этой сборке GTK bind не
+            // перевыпускает — тот же pitfall, что и с items_changed(pos,1,1);
+            // воспроизводим проверенный путь replay: снять весь список и
+            // выставить заново в новом порядке
+            var snapshot = new Gee.ArrayList<ChatItemBase> ();
+            for (uint i = 0; i < items.get_n_items (); i++) {
+                snapshot.add ((ChatItemBase) items.get_item (i));
+            }
+            snapshot.remove (b);
+            items.remove_all ();
+            foreach (var it in snapshot) {
+                items.append (it);
+            }
+            items.append (b);
+            history_replaced ();
+        }
+        freeze_open_parts ();
     }
 
     private ChatToolItem? upsert_tool (Json.Object? data, string raw_source, string state) {
