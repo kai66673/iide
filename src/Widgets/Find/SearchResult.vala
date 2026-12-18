@@ -17,6 +17,11 @@ public class Iide.SearchResult : Object {
     public Gtk.Widget? icon_widget { get; construct; }
     public int score { get; construct; }
 
+    // true для результатов, где line_content — СТРОКА КОНТЕНТА (текстовый
+    // поиск, «:» переход): SearchResultItem подсветит её моноширинным (.monospace
+    // из libadwaita). Для имён файлов/символов/команд — false (UI-шрифт)
+    public bool mono_preview { get; set; default = false; }
+
     public SearchResult (string file_path,
         string relative_path,
         int line_number,

@@ -50,8 +50,10 @@ public class Iide.Application : Adw.Application {
         action_manager.register_action (this, new PreferencesAction (this));
         action_manager.register_action (this, new ToggleMinimapAction (this));
         action_manager.register_action (this, new FuzzyFinderAction (this));
+        action_manager.register_action (this, new CommandPaletteAction (this));
         action_manager.register_action (this, new SearchSymbolAction (this));
         action_manager.register_action (this, new SearchInFilesAction (this));
+        action_manager.register_action (this, new SearchOpenEditorsAction (this));
         action_manager.register_action (this, new ZoomInAction ());
         action_manager.register_action (this, new ZoomOutAction ());
         action_manager.register_action (this, new ZoomResetAction ());
@@ -480,8 +482,8 @@ private class Iide.FuzzyFinderAction : Iide.AppAction {
     }
 
     public override string id { get { return "fuzzy-finder"; } }
-    public override string name { get { return _("Quick Open"); } }
-    public override string? description { get { return _("Open a file quickly by name"); } }
+    public override string name { get { return _("Quick Access"); } }
+    public override string? description { get { return _("Open files by name ('>' for commands)"); } }
     public override string? icon_name { get { return "system-search-symbolic"; } }
     public override string? category { get { return "File"; } }
     public override string? default_shortcut { get { return "<primary>p"; } }
@@ -493,9 +495,39 @@ private class Iide.FuzzyFinderAction : Iide.AppAction {
     public override void execute () {
         var win = app ? .active_window as Iide.Window;
         if (win != null) {
-            var dialog = new Iide.SearchWindow (win.session, win.session.document_manager);
-            dialog.set_active_page ("files");
-            dialog.present ();
+            // id/шорткат сохранены ради прежних пользователей: когда-то это был
+            // SearchWindow(файлы); теперь — единый Quick Access без префикса
+            var quick_access = new Iide.QuickAccess (win.session);
+            quick_access.present ();
+        }
+    }
+}
+
+private class Iide.CommandPaletteAction : Iide.AppAction {
+    private weak Iide.Application app;
+
+    public CommandPaletteAction (Iide.Application app) {
+        this.app = app;
+    }
+
+    public override string id { get { return "command-palette"; } }
+    public override string name { get { return _("Command Palette"); } }
+    public override string? description { get { return _("Run application commands"); } }
+    public override string? icon_name { get { return "applications-system-symbolic"; } }
+    public override string? category { get { return "Application"; } }
+    public override string? default_shortcut { get { return "<primary><shift>p"; } }
+
+    public override bool can_execute () {
+        return app ? .active_window is Iide.Window;
+    }
+
+    public override void execute () {
+        var win = app ? .active_window as Iide.Window;
+        if (win != null) {
+            // тот же Quick Access, что и Ctrl+P, с предзаполненным '>' — как '> '
+            // в VS Code: Ctrl+Shift+P ≡ Ctrl+P + '>'
+            var quick_access = new Iide.QuickAccess (win.session, ">");
+            quick_access.present ();
         }
     }
 }
@@ -551,6 +583,36 @@ private class Iide.SearchInFilesAction : Iide.AppAction {
         if (win != null) {
             var dialog = new Iide.SearchWindow (win.session, win.session.document_manager);
             dialog.set_active_page ("text");
+            dialog.present ();
+        }
+    }
+}
+
+private class Iide.SearchOpenEditorsAction : Iide.AppAction {
+    private weak Iide.Application app;
+
+    public SearchOpenEditorsAction (Iide.Application app) {
+        this.app = app;
+    }
+
+    public override string id { get { return "search-open-editors"; } }
+    public override string name { get { return _("Search in Open Editors"); } }
+    public override string? description { get { return _("Search text across currently open documents"); } }
+    public override string? icon_name { get { return "edit-find-symbolic"; } }
+    public override string? category { get { return "Edit"; } }
+    // Акселератора нет — вход через страницу «Open Editors» в SearchWindow
+    // и через будущую палитру команд (> search in open editors)
+    public override string? default_shortcut { get { return null; } }
+
+    public override bool can_execute () {
+        return app ? .active_window is Iide.Window;
+    }
+
+    public override void execute () {
+        var win = app ? .active_window as Iide.Window;
+        if (win != null) {
+            var dialog = new Iide.SearchWindow (win.session, win.session.document_manager);
+            dialog.set_active_page ("editors");
             dialog.present ();
         }
     }
